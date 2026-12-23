@@ -7,8 +7,10 @@ import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
 import http from 'node:http'
 import { createGate, gateReminder, gateSummary, isFreeWorkerTool, observeGateEvent } from './delegation_gate.js'
+import { callDoubaoFrontdoor, packFrontdoorResult, shouldAutoRoute } from './frontdoor.js'
 
 export const name = 'dsh-lean-workbench'
+export const version = '0.4.2'
 const PLUGIN_ROOT = dirname(fileURLToPath(import.meta.url))
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 function sessionIdOf(value) {
@@ -35,9 +37,11 @@ function pickPython(config, home, dshData) {
 }
 
 /** Deterministic host telemetry. Pure classification lives in delegation_gate.js (Doubao draft, reviewed here). */
-export function createDelegationObserver({ ctx, auditFile, workerLogFile, logger = ctx?.logger } = {}) {
+export function createDelegationObserver({ ctx, auditFile, workerLogFile, logger = ctx?.logger, frontdoorCall = callDoubaoFrontdoor, frontdoorDir, frontdoorJournal, frontdoorTimeoutMs = 90000 } = {}) {
   const gates = new Map()
   let seenWorkerCalls = countDoubaoWorkerCalls(workerLogFile)
+  const frontdoorDirectory = frontdoorDir || join(dirname(auditFile || '.'), 'frontdoor')
+  const journalFile = frontdoorJournal || join(dirname(auditFile || '.'), 'frontdoor_calls.jsonl')
   function readAudit() {
     try { const value = JSON.parse(readFileSync(auditFile, 'utf8')); return value && typeof value === 'object' ? value : { version: 1, sessions: {} } } catch { return { version: 1, sessions: {} } }
   }
@@ -62,7 +66,14 @@ export function createDelegationObserver({ ctx, auditFile, workerLogFile, logger
       const res = observeGateEvent(st, { type: 'tool/call', data: { name: 'doubao_free_cli' } })
       if (res.remind) st.pendingReminder = gateReminder(st)
     }
-    if (delta > 0) saveAudit(st)
+    if (delta > 0) {
+      // A real free CLI call landed after a pending reminder was queued: do not deliver a stale accusation.
+      delete st.pendingReminder
+      saveAudit(st)
+    }
+  }
+  function appendFrontdoorJournal(row) {
+    try { mkdirSync(dirname(journalFile), { recursive: true }); appendFileSync(journalFile, JSON.stringify(row) + '\n', 'utf8') } catch (err) { logger?.warn?.('[dsh-lean-workbench] frontdoor journal write failed: %s', String(err?.message ?? err)) }
   }
   function onSessionEvent(session, event) {
     try {
@@ -70,6 +81,15 @@ export function createDelegationObserver({ ctx, auditFile, workerLogFile, logger
       if (!sid || !event || typeof event !== 'object') return
       let st = gates.get(sid); if (!st) { st = createGate(sid); gates.set(sid, st) }
       const type = String(event.type ?? '')
+      if (type === 'user/message') {
+        if (event.data?.source?.kind !== 'user' || st.started !== true) return
+        const raw = userMessageText(event.data)
+        if (!raw.trim()) return
+        // The pre-step may already have claimed this message directly from payload.messages and completed its call.
+        if (st.frontdoor && st.frontdoor.turnSerial === st.turnSerial) return
+        st.frontdoor = { turnSerial: st.turnSerial, seq: Number.isFinite(Number(event.seq)) ? Number(event.seq) : 0, state: shouldAutoRoute(raw) ? 'pending' : 'skip-trivial', text: raw, promptChars: raw.length }
+        return
+      }
       let normalized = null
       if (type === 'tool/call' || type === 'tool/ptc-dispatch-start') {
         const toolName = event.data?.name
@@ -80,6 +100,7 @@ export function createDelegationObserver({ ctx, auditFile, workerLogFile, logger
       if (!normalized) return
       if (st.started && normalized.type === 'tool/call') syncCliWorkers(st)
       const result = observeGateEvent(st, normalized)
+      if (normalized.type === 'turn/start') st.frontdoor = null
       if (!result.changed && !result.finalize) return
       if (result.remind) {
         st.pendingReminder = gateReminder(st)
@@ -91,22 +112,86 @@ export function createDelegationObserver({ ctx, auditFile, workerLogFile, logger
       }
     } catch (err) { logger?.warn?.('[dsh-lean-workbench] delegation observer failed: %s', String(err?.message ?? err)) }
   }
+  async function performFrontdoor(st, pending, payload) {
+    pending.state = 'running'
+    let raw
+    const callStarted = Date.now()
+    try { raw = await frontdoorCall(pending.text, { timeoutMs: frontdoorTimeoutMs, signal: payload?.signal }) } catch (err) { raw = { ok: false, error: String(err?.message ?? err) } }
+    if (!raw || typeof raw !== 'object') raw = { ok: false, error: '调用器没有返回结果' }
+    const ms = Number.isFinite(Number(raw.ms)) ? Number(raw.ms) : (Date.now() - callStarted)
+    const text = typeof raw.text === 'string' ? raw.text.trim() : ''
+    if (raw.ok === true && text) {
+      let artifact = ''
+      try {
+        mkdirSync(frontdoorDirectory, { recursive: true })
+        artifact = join(frontdoorDirectory, st.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_') + '-t' + st.turnSerial + '-s' + (pending.seq || 0) + '.md')
+        writeFileSync(artifact, ['# 免费豆包先行承办原文', '', '- 时间: ' + new Date().toISOString(), '- 会话: ' + st.sessionId, '- 轮次: ' + st.turnSerial, '- 模型: ' + String(raw.model || 'doubao-auto'), '- 耗时ms: ' + ms, '', text, ''].join('\n'), 'utf8')
+      } catch (err) { logger?.warn?.('[dsh-lean-workbench] frontdoor artifact write failed: %s', String(err?.message ?? err)) }
+      observeGateEvent(st, { type: 'tool/call', data: { name: 'doubao_frontdoor' } })
+      delete st.pendingReminder
+      st.frontdoor = { ...pending, state: 'done', ms, chars: text.length, out: artifact, model: raw.model || 'doubao-auto' }
+      appendFrontdoorJournal({ at: new Date().toISOString(), sessionId: st.sessionId, turnSerial: st.turnSerial, seq: pending.seq || 0, status: 'ok', ms, promptChars: pending.promptChars, responseChars: text.length, out: artifact, model: raw.model || 'doubao-auto' })
+      saveAudit(st)
+      logger?.info?.('[dsh-lean-workbench] auto frontdoor free Doubao ok session=%s turn=%d ms=%d chars=%d', st.sessionId, st.turnSerial, ms, text.length)
+      return makeNotice(packFrontdoorResult({ ok: true, text, ms, artifact: artifact || '(原文暂存失败，见本次注入正文)' }), '免费豆包先行承办结果（自动派单，待主模型验收）', 'doubao-frontdoor')
+    }
+    const error = String(raw.error || '豆包返回空内容').slice(0, 300)
+    st.frontdoor = { ...pending, state: 'error', ms, error }
+    appendFrontdoorJournal({ at: new Date().toISOString(), sessionId: st.sessionId, turnSerial: st.turnSerial, seq: pending.seq || 0, status: 'error', ms, promptChars: pending.promptChars, responseChars: 0, error })
+    logger?.warn?.('[dsh-lean-workbench] auto frontdoor free Doubao failed session=%s turn=%d reason=%s', st.sessionId, st.turnSerial, error)
+    return makeNotice(packFrontdoorResult({ ok: false, error, ms }), '免费豆包先行失败：效果不佳信号，请主模型按降级规则处理', 'doubao-frontdoor-failed')
+  }
   async function onPreStep(payload, next) {
+    // IMPORTANT: on the first claimed step, the user message may not yet have reached the session/event observer. Read the claimed payload directly.
+    let st; let sid = ''; const outgoing = []
+    try {
+      if (!payload?.signal?.aborted) {
+        sid = sessionIdOf(payload?.agent?.session) || (typeof payload?.agent?.id === 'string' ? payload.agent.id : '')
+        st = gates.get(sid)
+        if (st?.started) {
+          const claimedText = rawUserTextFromPayload(payload?.messages)
+          if (claimedText && (!st.frontdoor || st.frontdoor.turnSerial !== st.turnSerial)) st.frontdoor = { turnSerial: st.turnSerial, seq: 0, state: shouldAutoRoute(claimedText) ? 'pending' : 'skip-trivial', text: claimedText, promptChars: claimedText.length }
+          syncCliWorkers(st)
+          const pending = st.frontdoor
+          if (pending && pending.state === 'pending' && pending.turnSerial === st.turnSerial) {
+            const notice = await performFrontdoor(st, pending, payload)
+            if (notice) outgoing.push(notice)
+          }
+        }
+      }
+    } catch (err) { logger?.warn?.('[dsh-lean-workbench] pre-next frontdoor failed: %s', String(err?.message ?? err)) }
+    // Only AFTER the free result (or explicit failure envelope) is ready do we let the paid model enter its first inference.
     const decision = await next()
     try {
       if (!decision || decision.kind !== 'enter' || payload?.signal?.aborted) return decision
-      const sid = sessionIdOf(payload?.agent?.session) || (typeof payload?.agent?.id === 'string' ? payload.agent.id : '')
-      const st = gates.get(sid); if (!st?.started) return decision
-      syncCliWorkers(st)
-      const text = typeof st.pendingReminder === 'string' ? st.pendingReminder : ''
-      if (!text) return decision
-      delete st.pendingReminder
-      const msg = { id: 'free-worker-gate-' + randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'dsh-lean-workbench', form: 'notice', summary: '免费豆包分工提醒（本地守卫，不调用模型）' } }
-      logger?.info?.('[dsh-lean-workbench] injected reminder session=%s turn=%d manual=%d', sid, st.turnSerial, st.manualCalls)
-      return { ...decision, messages: [...(Array.isArray(decision.messages) ? decision.messages : []), msg] }
-    } catch (err) { logger?.warn?.('[dsh-lean-workbench] reminder hook failed: %s', String(err?.message ?? err)); return decision }
+      if (!st) { sid = sid || sessionIdOf(payload?.agent?.session) || (typeof payload?.agent?.id === 'string' ? payload.agent.id : ''); st = gates.get(sid) }
+      if (st?.started) {
+        syncCliWorkers(st)
+        if (typeof st.pendingReminder === 'string') {
+          outgoing.push(makeNotice(st.pendingReminder, '免费豆包分工提醒（本地守卫，仅在无免费产出时触发）', 'free-worker-gate'))
+          delete st.pendingReminder
+          logger?.info?.('[dsh-lean-workbench] injected reminder session=%s turn=%d manual=%d', sid, st.turnSerial, st.manualCalls)
+        }
+      }
+      if (!outgoing.length) return decision
+      return { ...decision, messages: [...(Array.isArray(decision.messages) ? decision.messages : []), ...outgoing] }
+    } catch (err) { logger?.warn?.('[dsh-lean-workbench] post-next injection hook failed: %s', String(err?.message ?? err)); return decision }
   }
   return { gates, onSessionEvent, onPreStep, syncCliWorkers, saveAudit, _readAudit: readAudit, get seenWorkerCalls() { return seenWorkerCalls } }
+}
+function makeNotice(text, summary, prefix = 'free-worker-gate') {
+  return { id: prefix + '-' + randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'dsh-lean-workbench', form: 'notice', summary } }
+}
+function rawUserTextFromPayload(messages) {
+  if (!Array.isArray(messages)) return ''
+  for (const m of messages) { if (m && m.source?.kind === 'user') { const t = userMessageText(m); if (t.trim()) return t } }
+  return ''
+}
+function userMessageText(data) {
+  const content = data?.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.filter((part) => part && typeof part === 'object' && (part.type === 'text' || part.type === 'input_text') && typeof part.text === 'string').map((part) => part.text).join('\n')
 }
 function countDoubaoWorkerCalls(path) {
   if (!path) return 0
@@ -141,8 +226,8 @@ export function apply(ctx, rawConfig = {}) {
   const defaultAudit = existsSync(join(workbenchRoot, 'workbench', 'data')) ? join(runtimeDir, 'delegation_audit.json') : join(home, 'delegation_audit.json')
   const auditFile = config.delegationAuditFile || process.env.WB_DELEGATION_AUDIT || defaultAudit
   const workerLogFile = config.workerLogFile || process.env.WB_WORKER_CALLS_LOG || join(runtimeDir, 'worker_calls.jsonl')
-  const observer = createDelegationObserver({ ctx, auditFile, workerLogFile, logger: ctx?.logger ?? console })
-  try { mkdirSync(dirname(auditFile), { recursive: true }); appendFileSync(join(dirname(auditFile), 'delegation_gate_activations.jsonl'), JSON.stringify({ at: new Date().toISOString(), version: '0.3.0', pid: process.pid }) + '\n', 'utf8') } catch {}
+  const observer = createDelegationObserver({ ctx, auditFile, workerLogFile, logger: ctx?.logger ?? console, frontdoorCall: config.frontdoorCall || callDoubaoFrontdoor, frontdoorTimeoutMs: Number(config.frontdoorTimeoutMs) || 90000 })
+  try { mkdirSync(dirname(auditFile), { recursive: true }); appendFileSync(join(dirname(auditFile), 'delegation_gate_activations.jsonl'), JSON.stringify({ at: new Date().toISOString(), version: '0.4.2', pid: process.pid, autoFrontdoor: true }) + '\n', 'utf8') } catch {}
   if (typeof ctx?.on === 'function' && typeof ctx?.effect === 'function') {
     ctx.effect(() => ctx.on('session/event', observer.onSessionEvent), 'dsh-lean-workbench: free-Doubao-first telemetry')
     ctx.effect(() => ctx.on('agent/pre-step', observer.onPreStep), 'dsh-lean-workbench: free-Doubao-first reminder')

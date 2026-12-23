@@ -1,0 +1,70 @@
+/** Automatic free-Doubao front door. No main-model reasoning is needed to form the brief: raw user text + a fixed host template. */
+export const FRONTDOOR_URL = 'http://127.0.0.1:8793/v1/chat/completions'
+export const FRONTDOOR_MODEL = 'doubao-auto'
+export const DEFAULT_TIMEOUT_MS = 90000
+
+/** Only empty and purely social pings are exempt; anything that can be a task goes to Doubao first. */
+export function shouldAutoRoute(text) {
+  if (typeof text !== 'string') return false
+  const compact = text.replace(/[\s\p{P}\p{S}]/gu, '')
+  if (!compact) return false
+  return !/^(?:你好|您好|嗨|哈喽|在吗|在不在|谢谢|感谢|好的|好滴|好|嗯|收到|继续|测试|test|hi|hello|hey|ok|okay)[啊呀呢哦吧啦了你您]*$/iu.test(compact)
+}
+
+export const FRONTDOOR_SYSTEM = [
+  '你是这个对话的免费先行承办模型（豆包）。请自己独立思考和拆解，不要把规划工作返还给付费主模型。',
+  '直接针对用户原始需求产出你能给出的最佳实质结果：方案、分析、报告初稿或可运行代码/补丁。能直接回答就回答，不要反问；只有确实缺少关键信息才提出最少必要问题。',
+  '你不能调用本地工具或写文件，绝不谎称已运行、已测试、已保存或已修改；把需要主模型落地执行的步骤写清楚。',
+  '第一行必须严格输出机器可读交接标签：[豆包交接] status=DONE 或 NEED_CAPABILITY 或 BLOCKED; tool_calls=0; need=无 或 缺少的能力/信息。不能调用工具就如实标 NEED_CAPABILITY，不得把建议写成已执行。',
+  '不要堆砌客套或复述提示。标签后先给成果，最后用“验收要点”列出最多5条可检查标准。',
+].join('\n')
+
+/** Build the entire main-model handoff. The main model only accepts/corrects; it is not asked to redo the plan. */
+export function packFrontdoorResult({ ok, text, ms, artifact, error }) {
+  if (!ok) {
+    const why = String(error || '未知错误').slice(0, 300)
+    return '[免费豆包先行失败] 自动前台未取得可用结果（' + why + '，' + ms + 'ms）。这是效果不佳时的降级信号：请先判断能否用一次简短返工或零成本工具补救；不要声称已调用成功。'
+  }
+  return ['【免费豆包先行承办结果｜自动前台】','主模型无需重新拆解：以下由免费豆包在付费主模型首次推理前自主分析并产出，原文已留存：' + artifact,'只做验收：①满足用户诉求→直接机械落地必要格式/本地执行并验收交付，不重写拆解；②具体不合格→只诊断缺口并回派豆包，仍不合格才自行处理；③豆包是纯文本模型，其“已测试/已保存”式自述不算事实。','--- 豆包原文开始 ---',text.trim(),'--- 豆包原文结束 ---'].join('\n')
+}
+
+/** Deterministic T0 cleanup for the relay's observed repeated-prefix glitch. No extra model thought/token. */
+export function normalizeFrontdoorText(raw) {
+  let text = String(raw || '').trim()
+  const marker = '[豆包交接]'
+  if (text.startsWith(marker)) {
+    const second = text.indexOf(marker, marker.length)
+    if (second > 0) text = text.slice(second).trim()
+  }
+  return text
+}
+
+function extractContent(data) {
+  const c = data?.choices?.[0]?.message?.content
+  if (typeof c === 'string') return c.trim()
+  if (Array.isArray(c)) return c.map((x) => typeof x === 'string' ? x : (x?.text || '')).join('').trim()
+  return ''
+}
+
+/** Call local already-logged-in Doubao relay directly. Never throws; timeout/errors become explicit failed results. */
+export async function callDoubaoFrontdoor(text, { timeoutMs = DEFAULT_TIMEOUT_MS, url = FRONTDOOR_URL, model = FRONTDOOR_MODEL, signal, fetchImpl = globalThis.fetch } = {}) {
+  const started = Date.now()
+  if (typeof fetchImpl !== 'function') return { ok: false, error: 'Node fetch 不可用', ms: 0 }
+  const timeout = AbortSignal.timeout(Math.max(100, Number(timeoutMs) || DEFAULT_TIMEOUT_MS))
+  const combined = signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : timeout
+  try {
+    const response = await fetchImpl(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, signal: combined,
+      body: JSON.stringify({ model, stream: false, temperature: 0.25, max_tokens: 2200, messages: [{ role: 'system', content: FRONTDOOR_SYSTEM }, { role: 'user', content: String(text) }] }),
+    })
+    const raw = await response.text()
+    if (!response.ok) return { ok: false, error: 'HTTP ' + response.status + ': ' + raw.slice(0, 160), ms: Date.now() - started }
+    let data; try { data = JSON.parse(raw) } catch { return { ok: false, error: '返回不是 JSON', ms: Date.now() - started } }
+    const content = normalizeFrontdoorText(extractContent(data))
+    if (!content) return { ok: false, error: '豆包返回空内容', ms: Date.now() - started }
+    return { ok: true, text: content, ms: Date.now() - started, model: data.model || model }
+  } catch (err) {
+    const kind = err?.name === 'TimeoutError' ? '超时' : (err?.name === 'AbortError' ? '已中止' : '连接失败')
+    return { ok: false, error: kind + ': ' + String(err?.message || err).slice(0, 140), ms: Date.now() - started }
+  }
+}

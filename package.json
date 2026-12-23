@@ -1,7 +1,7 @@
 {
   "name": "dsh-lean-workbench",
-  "version": "0.3.0",
-  "description": "省钱工作台 DSH 原生侧栏与免费豆包分工守卫：本地控制台、先派免费模型的轮次提醒、真实调用审计。",
+  "version": "0.4.2",
+  "description": "省钱工作台 DSH 原生侧栏与免费豆包自动前台：付费主模型首次推理前先由豆包自主拆解承办，主模型验收；含轮次提醒与真实调用审计。",
   "license": "MIT",
   "type": "module",
   "main": "./index.js",
@@ -14,6 +14,7 @@
   "files": [
     "index.js",
     "delegation_gate.js",
+    "frontdoor.js",
     "client.js",
     "cordis.patch.yml",
     "icon.svg",
