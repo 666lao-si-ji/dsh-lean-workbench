@@ -37,8 +37,11 @@ DEFAULT_CONFIG = {
     "dashboard_output": "dashboard.html",
     "workers": {
         "text": [
+            {"id": "doubao-free", "label": "豆包（本机免费中继，首选文本/代码/分析工人）", "type": "openai-compatible", "enabled": True,
+             "base_url": "http://127.0.0.1:8793/v1/chat/completions", "model": "doubao-auto", "requires_key": False,
+             "cooldown_seconds": 1, "timeout_seconds": 150, "max_tokens": 4096, "daily_call_limit": 120, "max_prompt_chars": 11000},
             {"id": "local-qwen", "label": "本地 Qwen2.5-0.5B 草稿工人", "type": "local-llama", "enabled": True,
-             "script": "tools/local_llm.py", "python": sys.executable,
+             "script": "tools/local_llm.py", "python": "D:/Download/DSH/data/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe",
              "model": "Qwen2.5-0.5B-Instruct (Q4_K_M)", "model_path": ".tools/models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
              "n_ctx": 2048, "threads": 4, "cooldown_seconds": 0, "timeout_seconds": 180, "max_tokens": 450,
              "daily_call_limit": 200, "max_prompt_chars": 2400},
@@ -52,8 +55,8 @@ DEFAULT_CONFIG = {
              "max_tokens": 1200, "daily_call_limit": 50}
         ],
         "asr": {"id": "sensevoice-local", "label": "本地 SenseVoice", "enabled": True, "script": "tools/asr.py",
-                "python": sys.executable,
-                "model_dir": ".tools/models/sensevoice-onnx",
+                "python": "D:/Download/DSH/data/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe",
+                "model_dir": "D:/Download/DSH/data/speech-to-text/sensevoice/models/sensevoice-onnx",
                 "sample_rate": 16000, "chunk_seconds": 24, "language": "zh"}
     }
 }
@@ -746,7 +749,7 @@ class Workbench:
         last = float(pstate.get("last_attempt") or 0)
         remaining = max(0, int(cooldown - (now - last) + 0.999)) if last else 0
         if remaining > 0 and not wait:
-            raise WBError("免费工人 %s 冷却中，约需 %ds；不要连点。可改用零 token 工具/主代理，或稍后加 --wait。" % (provider["id"], remaining))
+            raise WBError("免费工人 %s 冷却中，约需 %ds；不要连点。先用零 token 工具，或明确值得时稍后重试；不静默改由主模型硬做。" % (provider["id"], remaining))
         if remaining > 0:
             if remaining > 180:
                 raise WBError("冷却时间异常（%ds），拒绝长睡；请稍后手动重试或降级。" % remaining)
@@ -847,7 +850,7 @@ class Workbench:
         if error:
             lowered = error.lower()
             if any(word in lowered for word in ("402", "429", "free_limit", "rate limit", "quota", "insufficient", "balance", "unauthorized", "401", "403")):
-                raise WBError("免费工人 %s 额度/限频/鉴权失败，已硬停，不自动重试：%s。改用零 token 工具或主代理。" % (provider["id"], error))
+                raise WBError("免费工人 %s 额度/限频/鉴权失败，已硬停，不自动重试：%s。改用零 token 工具或如实告知额度问题，不静默改由付费主模型。" % (provider["id"], error))
             raise WBError("免费工人 %s 调用失败，已停止，不自动重试：%s" % (provider["id"], error))
         if out_path:
             target = Path(out_path)
@@ -1169,7 +1172,7 @@ def build_parser():
     worker = sub.add_parser("worker", help="免费模型工人与本地 ASR")
     ws = worker.add_subparsers(dest="worker_cmd", required=True)
     q = ws.add_parser("list"); q.set_defaults(func=cmd_worker_list)
-    q = ws.add_parser("ask", help="向免费文本工人派一份低风险草稿"); q.add_argument("prompt", nargs="?", default="-"); q.add_argument("--system"); q.add_argument("--provider"); q.add_argument("--max-tokens", type=int); q.add_argument("--out", help="草稿落盘路径；强烈建议使用"); q.add_argument("--wait", action="store_true", help="仅在明确值得时等待限频冷却"); q.set_defaults(func=cmd_worker_ask)
+    q = ws.add_parser("ask", help="先派免费豆包写代码/分析/报告等可验收草稿，主代理验收"); q.add_argument("prompt", nargs="?", default="-"); q.add_argument("--system"); q.add_argument("--provider"); q.add_argument("--max-tokens", type=int); q.add_argument("--out", help="草稿落盘路径；强烈建议使用"); q.add_argument("--wait", action="store_true", help="仅在明确值得时等待限频冷却"); q.set_defaults(func=cmd_worker_ask)
 
     tool = sub.add_parser("tool", help="本机软件工具库：查看、添加、修改、运行（由控制台或主代理管理）")
     ts = tool.add_subparsers(dest="tool_cmd", required=True)
@@ -1332,7 +1335,7 @@ def cmd_exp_retire(wb, args):
 
 
 def cmd_worker_list(wb, args):
-    print("免费文本工人（只做低风险草稿；主代理验收）：")
+    print("免费模型工人（默认先派豆包做实质草稿/分析/审读；主代理验收）：")
     for provider in wb.text_providers():
         status, remaining = wb.worker_status(provider)
         if not provider.get("enabled", True):
@@ -1353,6 +1356,8 @@ def cmd_worker_list(wb, args):
             state_text = "上次失败已熔断，不自动重试"
         if provider.get("type") == "local-llama":
             mode = "本机离线 · 0 API token"
+        elif provider.get("id") == "doubao-free":
+            mode = "本机豆包中继 · 免费赠送额度 · 有限"
         elif not provider.get("api_key_env"):
             mode = "免密匿名"
         else:
@@ -1452,7 +1457,7 @@ def cmd_tools(wb, args):
     print("- 确定性变换：Python 文件/正则/JSON/测试、git、curl；别让模型逐条搬运或心算。")
     print("- 数据与办公文档：Python 3.12 已带 pandas / openpyxl / python-docx / python-pptx / Pillow / pypdf / lxml。")
     print("- 长音视频转写：本地 SenseVoice，wb.py asr <文件> --out <txt>（整段推理不占对话 token，只把需要部分读回）。")
-    print("- 低风险文字草稿：本机离线 Qwen2.5-0.5B，wb.py worker ask ... --out ...（免费但能力弱，只当草稿；主代理验收）。")
+    print("- 免费豆包执行：wb.py worker ask --provider doubao-free --out workbench/outbox/doubao/<草稿>（代码/分析/报告可派；免费额度有限，主代理验收）。本机离线 Qwen2.5-0.5B 仅适合极短低风险草稿。")
     print("- 查找：wb.py exp search 精准经验；wb.py find 场景索引；DSH 自带 grep/glob 查代码。")
     print("原则：原始大料留在文件里加工；只把必要的有界结果读进主上下文。")
     return 0
