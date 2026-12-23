@@ -25,7 +25,7 @@
 
 ## 当前验证范围（诚实声明）
 
-在 Windows + DSH desktop + dsh-better-sidebar 0.35.1 的真实窗口中，本插件的 `lean-workbench:workbench` Tab 已注册并打开本地控制台。要求记忆作为另一个独立插件的 `lean-workbench:requirements` Tab 同时出现。公开副本做了路径去标识化与打包回归；安装器已在隔离的全新目录从 GitHub 克隆后完整实跑（含 pnpm 安装宿主、固定版本 Python 依赖、从模型库下载并离线预热、自动启动本机控制台 HTTP 200）。这仍是同一台开发机上的隔离验收，**未在第二台物理机器上重装**。豆包登录是第三方插件的账号态，不属于本仓库，不随包分发。
+在 Windows + DSH desktop + dsh-better-sidebar 0.35.1 的真实窗口中，本插件的 `lean-workbench:workbench` Tab 已注册并打开本地控制台。要求记忆作为另一个独立插件的 `lean-workbench:requirements` Tab 同时出现。公开副本做了路径去标识化与打包回归；安装器已在隔离的全新目录从 GitHub 克隆后完整实跑（含 pnpm 安装宿主、固定版本 Python 依赖、从模型库下载并离线预热、自动启动本机控制台 HTTP 200）。这仍是同一台开发机上的隔离验收，**未在第二台物理机器上重装**。另用 DSH 自带 CLI 在隔离 `DSH_HOME` 实际执行 `dsh plugin --profile desktop add github:666lao-si-ji/dsh-lean-workbench`，pnpm 从公开 GitHub 解析并安装 `0.2.0` 成功；完整一键安装仍应使用安装器，因为它还负责启用 `dsh-better-sidebar` 宿主、登记配置并准备本地引擎。豆包登录是第三方插件的账号态，不属于本仓库，不随包分发。
 
 ## 许可
 
