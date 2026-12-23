@@ -40,7 +40,7 @@ Write-Host ('DSH data home: ' + $DshHome)
 $Python = $env:WB_VAULT_PYTHON
 if (-not $Python) {
   $runs = Join-Path $DshHome 'dsh-runtimes'
-  if (Test-Path $runs) { $found = Get-ChildItem -Path $runs -Filter python.exe -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'dependencies.*python' } | Sort-Object @{Expression={if ($_.FullName -match 'primary') {0} else {1}}},FullName | Select-Object -First 1; if ($found) { $Python = $found.FullName } }
+  if (Test-Path $runs) { $found = Get-ChildItem -Path $runs -Filter python.exe -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Directory.Name -eq 'python' -and $_.Directory.Parent.Name -eq 'dependencies' } | Sort-Object @{Expression={if ($_.FullName -match 'primary') {0} else {1}}},FullName | Select-Object -First 1; if ($found) { $Python = $found.FullName } }
 }
 if (-not $Python) { $Python = 'python' }
 $Node = Get-ChildItem -Path (Join-Path $DshHome 'dsh-runtimes') -Filter node.exe -Recurse -ErrorAction SilentlyContinue | Sort-Object @{Expression={if ($_.FullName -match 'primary') {0} else {1}}},FullName | Select-Object -First 1
@@ -66,7 +66,7 @@ foreach ($pair in @(@($App,'dsh-lean-workbench'),@($Req,'dsh-requirement-memory'
 # Update only DSH's profile manifest; no global npm/pnpm config is changed.
 $PkgPath = Join-Path $DshProfile 'package.json'
 $pkg = Get-Content -LiteralPath $PkgPath -Raw -Encoding UTF8 | ConvertFrom-Json
-foreach ($name in @('dsh-better-sidebar','dsh-lean-workbench','dsh-requirement-memory')) { if (-not $pkg.dependencies.PSObject.Properties[$name]) { $pkg.dependencies | Add-Member -NotePropertyName $name -NotePropertyValue ('file:' + (Join-Path $InstallRoot ($(if ($name -eq 'dsh-requirement-memory') {'app/dsh-requirement-memory'} elseif ($name -eq 'dsh-lean-workbench') {'app'} else {'app'})))) } }
+foreach ($name in @('dsh-lean-workbench','dsh-requirement-memory')) { if (-not $pkg.dependencies.PSObject.Properties[$name]) { $rel = if ($name -eq 'dsh-requirement-memory') { 'app/dsh-requirement-memory' } else { 'app' }; $pkg.dependencies | Add-Member -NotePropertyName $name -NotePropertyValue ('file:' + (Join-Path $InstallRoot $rel)) } }
 $bundles = [System.Collections.ArrayList]@($pkg.dsh.profile.bundles)
 foreach ($name in @('dsh-better-sidebar','dsh-lean-workbench','dsh-requirement-memory')) { if ($bundles -notcontains $name) { [void]$bundles.Add($name) } }
 $pkg.dsh.profile.bundles = @($bundles)
