@@ -43,6 +43,9 @@ DEFAULT_CONFIG = {
             {"id": "doubao-free", "label": "豆包（本机免费中继，首选文本/代码/分析工人）", "type": "openai-compatible", "enabled": True,
              "base_url": "http://127.0.0.1:8793/v1/chat/completions", "model": "doubao-auto", "requires_key": False,
              "cooldown_seconds": 1, "timeout_seconds": 150, "max_tokens": 4096, "daily_call_limit": 120, "max_prompt_chars": 11000},
+            {"id": "doubao-desktop", "label": "豆包工作桌面（已登录本地电脑代理，会真实写文件/执行）", "type": "doubao-desktop", "enabled": True,
+             "script": "tools/doubao_desktop.mjs", "node": "D:/Download/DSH/data/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node.exe", "model": "doubao-desktop-work",
+             "cooldown_seconds": 0, "timeout_seconds": 300, "max_tokens": 4096, "daily_call_limit": 30, "max_prompt_chars": 12000},
             {"id": "local-qwen", "label": "本地 Qwen2.5-0.5B 草稿工人", "type": "local-llama", "enabled": True,
              "script": "tools/local_llm.py", "python": "D:/Download/DSH/data/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe",
              "model": "Qwen2.5-0.5B-Instruct (Q4_K_M)", "model_path": ".tools/models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
@@ -584,6 +587,12 @@ class Workbench:
                     issues.append("本地模型 Python 运行时不存在")
                 else:
                     details.append("%s 就绪" % provider.get("label", provider.get("id", "本地模型")))
+            elif kind == "doubao-desktop":
+                script = self.root / provider.get("script", "tools/doubao_desktop.mjs")
+                if not script.is_file() or not Path(provider.get("node", "")).is_file():
+                    issues.append("%s 需要可用的 Node 与桌面工作桥脚本" % provider.get("id", "?"))
+                else:
+                    details.append("%s 桥接脚本与 Node 就绪（需已登录桌面工作运行；按需确认，不自动批准）" % provider.get("label", provider.get("id", "豆包桌面")))
             elif kind == "deepseek-web":
                 script = self.root / provider.get("script", "tools/deepseek_web.mjs")
                 if not script.is_file() or not Path(provider.get("node", "")).is_file():
@@ -637,9 +646,10 @@ class Workbench:
     def provider_available(self, provider):
         if not provider.get("enabled", True):
             return False
-        if provider.get("type") == "deepseek-web":
+        if provider.get("type") in ("deepseek-web", "doubao-desktop"):
             node = Path(provider.get("node", ""))
-            script = self.root / provider.get("script", "tools/deepseek_web.mjs")
+            default_script = "tools/deepseek_web.mjs" if provider.get("type") == "deepseek-web" else "tools/doubao_desktop.mjs"
+            script = self.root / provider.get("script", default_script)
             return bool(script.is_file() and node.is_file())
         if provider.get("type") == "local-llama":
             script = self.root / provider.get("script", "tools/local_llm.py")
@@ -710,6 +720,38 @@ class Workbench:
         if not text:
             raise WBError("DeepSeek 网页返回空内容")
         return {"content": text, "usage": {}, "latency_ms": data.get("ms"), "url": data.get("url") or ""}
+
+    def _run_doubao_desktop(self, provider, prompt, system, timeout):
+        script = self.root / provider.get("script", "tools/doubao_desktop.mjs")
+        node = Path(provider.get("node", ""))
+        if not script.is_file() or not node.is_file():
+            raise WBError("豆包桌面工作桥缺少脚本或 Node")
+        combined = ((str(system).strip() + chr(10) + chr(10)) if system else "") + prompt
+        env = dict(os.environ); env["PYTHONIOENCODING"] = "utf-8"
+        try:
+            proc = subprocess.run([str(node), str(script), "--timeout-ms", str(int(timeout * 1000))], input=combined, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=timeout + 15)
+        except subprocess.TimeoutExpired:
+            raise WBError("等待豆包桌面工作桥超时；桌面任务可能仍在运行，不要并发改同一文件")
+        except OSError as exc:
+            raise WBError("无法启动豆包桌面工作桥：%s" % exc)
+        lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
+        data = None
+        for line in reversed(lines):
+            try:
+                data = json.loads(line); break
+            except ValueError:
+                continue
+        if not isinstance(data, dict):
+            raise WBError("豆包桌面工作桥无 JSON（exit %s）：%s" % (proc.returncode, (proc.stderr or proc.stdout or "")[-220:]))
+        if not data.get("ok") or proc.returncode != 0:
+            extra = ""
+            if data.get("needsHuman"): extra += "（等待用户授权，任务可能仍在运行）"
+            if data.get("stillRunning"): extra += "（仍在运行，勿并发修改）"
+            raise WBError(str(data.get("error") or "豆包桌面调用失败") + extra)
+        text = str(data.get("text", "")).strip()
+        if not text:
+            raise WBError("豆包桌面没有回传最终正文")
+        return {"content": text, "usage": {}, "latency_ms": data.get("ms"), "href": data.get("href") or "", "desktop": True}
 
     def resolve_provider(self, provider):
         resolved = dict(provider)
@@ -831,6 +873,9 @@ class Workbench:
         try:
             if provider.get("type") == "deepseek-web":
                 result = self._run_deepseek_web(provider, prompt, system, chosen_timeout)
+                content = result["content"]; usage = result.get("usage") or {}
+            elif provider.get("type") == "doubao-desktop":
+                result = self._run_doubao_desktop(provider, prompt, system, chosen_timeout)
                 content = result["content"]; usage = result.get("usage") or {}
             elif provider.get("type") == "local-llama":
                 local = self._run_local_llm(provider, prompt, system, chosen_tokens, chosen_timeout)
@@ -1380,7 +1425,7 @@ def cmd_exp_retire(wb, args):
 
 
 def cmd_worker_list(wb, args):
-    print("免费模型工人（三级路由：DeepSeek网页做文字 → 豆包做复杂推理/草稿 → 主模型验收或接手）：")
+    print("免费模型工人（DeepSeek网页文字 → 豆包复杂推理/草稿 → 豆包桌面本地电脑代理执行代码 → 主模型验收/兜底）：")
     for provider in wb.text_providers():
         status, remaining = wb.worker_status(provider)
         if not provider.get("enabled", True):
@@ -1403,6 +1448,8 @@ def cmd_worker_list(wb, args):
             mode = "本机离线 · 0 API token"
         elif provider.get("type") == "deepseek-web":
             mode = "已登录网页免费通道 · 不开API"
+        elif provider.get("type") == "doubao-desktop":
+            mode = "豆包工作桌面 · 本地电脑代理 · 会真实写文件/执行"
         elif provider.get("id") == "doubao-free":
             mode = "本机豆包中继 · 免费赠送额度 · 有限"
         elif not provider.get("api_key_env"):

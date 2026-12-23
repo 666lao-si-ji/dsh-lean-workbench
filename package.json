@@ -1,7 +1,7 @@
 {
   "name": "dsh-lean-workbench",
-  "version": "0.5.1",
-  "description": "省钱工作台原生侧栏与三级免费路由：文字先交已登录DeepSeek网页版，方案及可独立验收的代码草稿交豆包，实际本机执行/工程落地才唤醒付费主模型。",
+  "version": "0.6.0",
+  "description": "省钱工作台 v0.6.0：文字交DeepSeek网页版，复杂方案/纯代码草稿交豆包文本，符合安全边界的本地编码任务交豆包桌面本地电脑代理真实执行，主模型验收；高风险、凭证、外部副作用或未验证落地保留主模型。",
   "license": "MIT",
   "type": "module",
   "main": "./index.js",
@@ -16,6 +16,7 @@
     "delegation_gate.js",
     "frontdoor.js",
     "tier_router.mjs",
+    "desktop_delegation.mjs",
     "client.js",
     "cordis.patch.yml",
     "icon.svg",

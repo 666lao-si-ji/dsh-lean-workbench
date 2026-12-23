@@ -132,11 +132,11 @@ export function createDelegationObserver({ ctx, auditFile, workerLogFile, logger
       return makeNotice(['【模型路由｜T3 主模型直接经办】自动分诊：' + reason + '。本轮不先消耗免费文字额度；请按用户原话直接用工具完成并验证。','（这是零模型分类结果；若实际只是普通文字问答，请修正路由经验，不要扩大手工处理范围。）'].join('\n'), '模型路由 T3：主模型直接经办', 'model-router-t3')
     }
     if (raw.ok === true && text) {
-      const provider = raw.provider === 'deepseek-web' ? 'deepseek-web' : 'doubao'
-      const tier = raw.tier || (provider === 'deepseek-web' ? 'T1' : 'T2')
-      const modelName = String(raw.model || (provider === 'deepseek-web' ? 'deepseek-web' : 'doubao-auto'))
-      const toolName = provider === 'deepseek-web' ? 'deepseek_web_frontdoor' : 'doubao_frontdoor'
-      const who = provider === 'deepseek-web' ? 'DeepSeek网页版' : '豆包'
+      const provider = raw.provider === 'deepseek-web' ? 'deepseek-web' : (raw.provider === 'doubao-desktop' ? 'doubao-desktop' : 'doubao')
+      const tier = raw.tier || (provider === 'deepseek-web' ? 'T1' : (provider === 'doubao-desktop' ? 'T2D' : 'T2'))
+      const modelName = String(raw.model || (provider === 'deepseek-web' ? 'deepseek-web' : (provider === 'doubao-desktop' ? 'doubao-desktop-work' : 'doubao-auto')))
+      const toolName = provider === 'deepseek-web' ? 'deepseek_web_frontdoor' : (provider === 'doubao-desktop' ? 'doubao_desktop_frontdoor' : 'doubao_frontdoor')
+      const who = provider === 'deepseek-web' ? 'DeepSeek网页版' : (provider === 'doubao-desktop' ? '桌面豆包本地代理' : '豆包')
       let artifact = ''
       try {
         mkdirSync(frontdoorDirectory, { recursive: true })
@@ -146,19 +146,22 @@ export function createDelegationObserver({ ctx, auditFile, workerLogFile, logger
       observeGateEvent(st, { type: 'tool/call', data: { name: toolName } })
       delete st.pendingReminder
       st.tier = tier
-      st.frontdoor = { ...pending, state: 'done', ms, chars: text.length, out: artifact, model: modelName, provider, tier, route: raw.route || tier + ':' + provider }
-      appendFrontdoorJournal({ at: new Date().toISOString(), sessionId: st.sessionId, turnSerial: st.turnSerial, seq: pending.seq || 0, status: 'ok', tier, provider, route: raw.route || tier + ':' + provider, ms, promptChars: pending.promptChars, responseChars: text.length, out: artifact, model: modelName, ...(raw.escalatedFrom ? { escalatedFrom: raw.escalatedFrom, fallbackReason: raw.fallbackReason } : {}) })
+      st.frontdoor = { ...pending, state: 'done', ms, chars: text.length, out: artifact, model: modelName, provider, tier, route: raw.route || tier + ':' + provider, ...(raw.href ? { href: raw.href } : {}), ...(raw.timer ? { timer: raw.timer } : {}) }
+      appendFrontdoorJournal({ at: new Date().toISOString(), sessionId: st.sessionId, turnSerial: st.turnSerial, seq: pending.seq || 0, status: 'ok', tier, provider, route: raw.route || tier + ':' + provider, ms, promptChars: pending.promptChars, responseChars: text.length, out: artifact, model: modelName, ...(raw.href ? { href: raw.href } : {}), ...(raw.timer ? { timer: raw.timer } : {}), ...(raw.escalatedFrom ? { escalatedFrom: raw.escalatedFrom, fallbackReason: raw.fallbackReason } : {}) })
       saveAudit(st)
       logger?.info?.('[dsh-lean-workbench] auto frontdoor %s %s ok session=%s turn=%d ms=%d chars=%d route=%s', tier, provider, st.sessionId, st.turnSerial, ms, text.length, raw.route || '')
-      return makeNotice(packFrontdoorResult({ ok: true, text, ms, artifact: artifact || '(原文暂存失败，见本次注入正文)', provider, tier }), (provider === 'deepseek-web' ? 'DeepSeek网页版 T1 文字层结果（自动路由，待主模型验收）' : '免费豆包先行承办结果（自动路由，待主模型验收）'), provider === 'deepseek-web' ? 'deepseek-web-frontdoor' : 'doubao-frontdoor')
+      return makeNotice(packFrontdoorResult({ ok: true, text, ms, artifact: artifact || '(原文暂存失败，见本次注入正文)', provider, tier }), (provider === 'deepseek-web' ? 'DeepSeek网页版 T1 文字层结果（自动路由，待主模型验收）' : (provider === 'doubao-desktop' ? '桌面豆包 T2D 本机承办回传（主模型须核验实际改动和测试）' : '免费豆包先行承办结果（自动路由，待主模型验收）')), provider === 'deepseek-web' ? 'deepseek-web-frontdoor' : (provider === 'doubao-desktop' ? 'doubao-desktop-frontdoor' : 'doubao-frontdoor'))
     }
-    const provider = raw.provider === 'deepseek-web' ? 'deepseek-web' : 'doubao'
-    const tier = raw.tier || (provider === 'deepseek-web' ? 'T1' : 'T2')
-    const error = String(raw.error || '免费模型返回空内容').slice(0, 300)
-    st.frontdoor = { ...pending, state: 'error', ms, error, provider, tier, route: raw.route || tier + ':failed' }
+    const provider = raw.provider === 'deepseek-web' ? 'deepseek-web' : (raw.provider === 'doubao-desktop' ? 'doubao-desktop' : 'doubao')
+    const tier = raw.tier || (provider === 'deepseek-web' ? 'T1' : (provider === 'doubao-desktop' ? 'T2D' : 'T2'))
+    let error = String(raw.error || '免费模型返回空内容')
+    if (provider === 'doubao-desktop') { if (raw.busy) error += '（桌面正忙）'; if (raw.needsHuman) error += '（等待用户授权/确认，桌面任务可能仍在运行）'; if (raw.stillRunning) error += '（桌面任务可能仍在运行，不要并发改同一文件）' }
+    error = error.slice(0, 450); const unsafeRunning = provider === 'doubao-desktop' && !!(raw.needsHuman || raw.stillRunning || raw.busy)
+    if (unsafeRunning) st.tier = 'T3'
+    st.frontdoor = { ...pending, state: 'error', ms, error, provider, tier, route: raw.route || tier + ':failed', stillRunning: unsafeRunning }
     appendFrontdoorJournal({ at: new Date().toISOString(), sessionId: st.sessionId, turnSerial: st.turnSerial, seq: pending.seq || 0, status: 'error', tier, provider, route: raw.route || '', ms, promptChars: pending.promptChars, responseChars: 0, error })
     logger?.warn?.('[dsh-lean-workbench] auto frontdoor failed session=%s turn=%d tier=%s reason=%s', st.sessionId, st.turnSerial, tier, error)
-    return makeNotice(packFrontdoorResult({ ok: false, error, ms, provider, tier }), '免费模型先行失败：效果不佳信号，请主模型按升级规则处理', provider === 'deepseek-web' ? 'deepseek-web-frontdoor-failed' : 'doubao-frontdoor-failed')
+    return makeNotice(packFrontdoorResult({ ok: false, error, ms, provider, tier }), '免费模型先行失败：效果不佳信号，请主模型按升级规则处理', provider === 'deepseek-web' ? 'deepseek-web-frontdoor-failed' : (provider === 'doubao-desktop' ? 'doubao-desktop-frontdoor-failed' : 'doubao-frontdoor-failed'))
   }
   async function onPreStep(payload, next) {
     // IMPORTANT: on the first claimed step, the user message may not yet have reached the session/event observer. Read the claimed payload directly.
@@ -231,6 +234,25 @@ export function callDeepseekWebCli(text, { nodePath, scriptPath, timeoutMs = 150
     try { child.stdin.end(String(text || '')) } catch (e) { finish({ ok: false, error: String(e?.message || e) }) }
   })
 }
+/** Spawn the authorized bridge to the already-running Doubao Work desktop app. It never reads credentials or approves prompts. */
+export function callDoubaoDesktopCli(text, { nodePath, scriptPath, timeoutMs = 300000, signal } = {}) {
+  return new Promise((resolve) => {
+    const started = Date.now()
+    if (!nodePath || !existsSync(nodePath)) { resolve({ ok: false, error: '找不到可用于豆包桌面工作线程的 Node', ms: 0, provider: 'doubao-desktop', tier: 'T2D' }); return }
+    if (!scriptPath || !existsSync(scriptPath)) { resolve({ ok: false, error: '找不到 workbench/tools/doubao_desktop.mjs', ms: 0, provider: 'doubao-desktop', tier: 'T2D' }); return }
+    let out = ''; let err = ''; let settled = false
+    const child = spawn(nodePath, [scriptPath, '--timeout-ms', String(Math.max(15000, Number(timeoutMs) || 300000))], { cwd: dirname(dirname(scriptPath)), env: { ...process.env, PYTHONIOENCODING: 'utf-8' }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+    const finish = (r) => { if (settled) return; settled = true; clearTimeout(timer); try { signal?.removeEventListener?.('abort', onAbort) } catch {} resolve({ provider: 'doubao-desktop', tier: 'T2D', ms: Date.now() - started, ...r }) }
+    const onAbort = () => { try { child.kill() } catch {} ; finish({ ok: false, error: '主流程已中止；桌面任务可能仍在运行，不要并发修改', stillRunning: true }) }
+    const timer = setTimeout(() => { try { child.kill() } catch {} ; finish({ ok: false, error: '等待桌面豆包桥超时；桌面任务可能仍在运行，不要并发修改同一文件', stillRunning: true }) }, Math.max(15000, Number(timeoutMs) || 300000) + 12000)
+    if (signal?.aborted) { onAbort(); return } try { signal?.addEventListener?.('abort', onAbort, { once: true }) } catch {}
+    child.on('error', (e) => finish({ ok: false, error: '无法启动桌面豆包桥: ' + String(e?.message || e) }))
+    child.stdout.on('data', (chunk) => { out += chunk.toString('utf8'); if (out.length > 4000000) { try { child.kill() } catch {}; finish({ ok: false, error: '桌面豆包回传超出范围', stillRunning: true }) } })
+    child.stderr.on('data', (chunk) => { err += chunk.toString('utf8'); if (err.length > 100000) err = err.slice(-50000) })
+    child.on('close', (code) => { try { const lines = out.trim().split(/\r?\n/).filter(Boolean); const data = JSON.parse(lines[lines.length - 1] || '{}'); if (data.ok === true && typeof data.text === 'string' && data.text.trim()) finish({ ...data, ok: true, text: data.text.trim(), ms: Number(data.ms) || Date.now() - started, model: data.model || 'doubao-desktop-work' }); else finish({ ...data, ok: false, error: String(data.error || ('桌面豆包桥异常退出 code=' + code + ' ' + err.slice(-180))).slice(0, 500), exitCode: code }) } catch (e) { finish({ ok: false, error: '桌面豆包桥无 JSON 结果: ' + String(e?.message || e).slice(0, 160) + ' ' + err.slice(-180), exitCode: code }) } })
+    try { child.stdin.end(String(text || '')) } catch (e) { finish({ ok: false, error: String(e?.message || e), stillRunning: true }) }
+  })
+}
 function findNodeExecutable(config, dshData) {
   const explicit = config.nodePath || process.env.WB_NODE_PATH
   if (explicit && existsSync(explicit)) return explicit
@@ -241,7 +263,7 @@ function findNodeExecutable(config, dshData) {
 }
 function countDoubaoWorkerCalls(path) {
   if (!path) return 0
-  try { let n = 0; for (const line of readFileSync(path, 'utf8').split(/\r?\n/)) { if (!line.trim()) continue; try { const row = JSON.parse(line); if ((row.provider === 'doubao-free' || row.provider === 'deepseek-web') && row.status === 'ok' && !row.error) n++ } catch {} } return n } catch { return 0 }
+  try { let n = 0; for (const line of readFileSync(path, 'utf8').split(/\r?\n/)) { if (!line.trim()) continue; try { const row = JSON.parse(line); if ((row.provider === 'doubao-free' || row.provider === 'deepseek-web' || row.provider === 'doubao-desktop') && row.status === 'ok' && !row.error) n++ } catch {} } return n } catch { return 0 }
 }
 
 export function apply(ctx, rawConfig = {}) {
@@ -273,11 +295,14 @@ export function apply(ctx, rawConfig = {}) {
   const auditFile = config.delegationAuditFile || process.env.WB_DELEGATION_AUDIT || defaultAudit
   const workerLogFile = config.workerLogFile || process.env.WB_WORKER_CALLS_LOG || join(runtimeDir, 'worker_calls.jsonl')
   const frontdoorTimeoutMs = Number(config.frontdoorTimeoutMs) || 150000
+  const desktopTimeoutMs = Math.max(15000, Number(config.desktopTimeoutMs) || 300000)
   const nodeForWeb = findNodeExecutable(config, dshData)
   const deepseekScript = config.deepseekWebScript || join(workbenchRoot, 'workbench', 'tools', 'deepseek_web.mjs')
-  const tieredFrontdoor = config.frontdoorCall || ((text, options = {}) => routeFreeWork(text, { doubaoCall: callDoubaoFrontdoor, deepseekCall: (t, o) => callDeepseekWebCli(t, { nodePath: nodeForWeb, scriptPath: deepseekScript, timeoutMs: o?.timeoutMs ?? frontdoorTimeoutMs, signal: o?.signal }), timeoutMs: options.timeoutMs ?? frontdoorTimeoutMs, signal: options.signal, logger: ctx?.logger ?? console }))
+  const doubaoDesktopScript = config.doubaoDesktopScript || join(workbenchRoot, 'workbench', 'tools', 'doubao_desktop.mjs')
+  const desktopCall = config.desktopWorker === false ? undefined : (t, o) => callDoubaoDesktopCli(t, { nodePath: nodeForWeb, scriptPath: doubaoDesktopScript, timeoutMs: o?.timeoutMs ?? desktopTimeoutMs, signal: o?.signal })
+  const tieredFrontdoor = config.frontdoorCall || ((text, options = {}) => routeFreeWork(text, { doubaoCall: callDoubaoFrontdoor, deepseekCall: (t, o) => callDeepseekWebCli(t, { nodePath: nodeForWeb, scriptPath: deepseekScript, timeoutMs: o?.timeoutMs ?? frontdoorTimeoutMs, signal: o?.signal }), desktopCall, workspaceRoot, desktopTimeoutMs, timeoutMs: options.timeoutMs ?? frontdoorTimeoutMs, signal: options.signal, logger: ctx?.logger ?? console }))
   const observer = createDelegationObserver({ ctx, auditFile, workerLogFile, logger: ctx?.logger ?? console, frontdoorCall: tieredFrontdoor, frontdoorTimeoutMs })
-  try { mkdirSync(dirname(auditFile), { recursive: true }); appendFileSync(join(dirname(auditFile), 'delegation_gate_activations.jsonl'), JSON.stringify({ at: new Date().toISOString(), version: '0.5.1', pid: process.pid, autoFrontdoor: true, tiers: ['T1:deepseek-web', 'T2:doubao', 'T3:main'], codeDrafts: 'T2-doubao', desktopAgentAutoRouted: false }) + '\n', 'utf8') } catch {}
+  try { mkdirSync(dirname(auditFile), { recursive: true }); appendFileSync(join(dirname(auditFile), 'delegation_gate_activations.jsonl'), JSON.stringify({ at: new Date().toISOString(), version: '0.6.0', pid: process.pid, autoFrontdoor: true, tiers: ['T1:deepseek-web', 'T2:doubao', 'T2D:doubao-desktop', 'T3:main'], codeDrafts: 'T2-doubao', desktopAgentAutoRouted: config.desktopWorker !== false, desktopTimeoutMs }) + '\n', 'utf8') } catch {}
   if (typeof ctx?.on === 'function' && typeof ctx?.effect === 'function') {
     ctx.effect(() => ctx.on('session/event', observer.onSessionEvent), 'dsh-lean-workbench: free-Doubao-first telemetry')
     ctx.effect(() => ctx.on('agent/pre-step', observer.onPreStep), 'dsh-lean-workbench: free-Doubao-first reminder')

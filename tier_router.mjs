@@ -1,5 +1,6 @@
-/** Deterministic zero-token triage: plain text → DeepSeek web; plans and code drafts → Doubao; tool/file/code execution and full-project delivery → paid main. */
-export const TIER_WORKERS = Object.freeze({ T1: 'deepseek-web', T2: 'doubao', T3: 'main' })
+import { desktopDelegationEligibility, buildDesktopBrief } from './desktop_delegation.mjs'
+/** Deterministic zero-token triage: plain text → DeepSeek web; plans and code drafts → Doubao; eligible local coding work → signed-in Doubao Work desktop agent; high-risk or unverified local work → paid main. */
+export const TIER_WORKERS = Object.freeze({ T1: 'deepseek-web', T2: 'doubao', T2D: 'doubao-desktop', T3: 'main' })
 const RULES = [
   { tier: 'T3', worker: 'main', reason: '要接入或改造软硬件/工程系统，唤醒付费主模型', re: /((网页版|插件|接口|模型|软件|工具|机器人|系统|服务|api|工作台).{0,10}(接入|集成|部署|安装|配置|搭建|开发|实现)|(接入|集成|部署|安装|配置|搭建|开发|改造).{0,10}(网页版|插件|接口|模型|软件|工具|机器人|系统|服务|api|工作台))/i },
   { tier: 'T3', worker: 'main', reason: '需要本机文件、软件、执行或工程集成，唤醒付费主模型', re: /(打开|操作|控制|点击|操控).{0,14}(电脑|桌面|软件|浏览器|网页|应用|autocad|cad|excel|word|微信|qq|cad)/i },
@@ -23,7 +24,14 @@ export function classifyTaskTier(raw) {
 }
 
 /** Run the free tier first. Only infrastructure failure at T1 falls through to Doubao; content quality stays a main-model acceptance decision. */
-export async function routeFreeWork(text, { doubaoCall, deepseekCall, timeoutMs = 150000, signal, logger } = {}) {
+export async function routeFreeWork(text, { doubaoCall, deepseekCall, desktopCall, workspaceRoot = 'D:/Download/DSH Workench', desktopTimeoutMs = 300000, timeoutMs = 150000, signal, logger } = {}) {
+  const desktop = desktopDelegationEligibility(text, { workspaceRoot })
+  if (desktop.eligible && typeof desktopCall === 'function') {
+    let r
+    try { r = await desktopCall(buildDesktopBrief(text, { workspaceRoot }), { timeoutMs: desktopTimeoutMs, signal }) } catch (err) { r = { ok: false, error: String(err?.message || err) } }
+    if (r?.ok === true && String(r.text || '').trim()) return { ...r, ok: true, text: String(r.text).trim(), tier: 'T2D', provider: 'doubao-desktop', model: r.model || 'doubao-desktop-work', route: 'T2D:doubao-desktop', reason: desktop.reason }
+    return { ok: false, tier: 'T2D', provider: 'doubao-desktop', model: 'doubao-desktop-work', route: 'T2D:FAILED', error: '桌面豆包未交付可用于验收的结果：' + String(r?.error || '返回空内容').slice(0, 320), ms: Number(r?.ms) || 0, busy: !!r?.busy, needsHuman: !!r?.needsHuman, stillRunning: !!r?.stillRunning, partial: String(r?.partial || '').slice(0, 2000), reason: desktop.reason }
+  }
   const decision = classifyTaskTier(text)
   if (decision.tier === 'T3') return { ok: true, handledByMain: true, tier: 'T3', provider: 'main', model: 'paid-main', text: '', ms: 0, route: 'T3:main-direct', reason: decision.reason }
   if (decision.tier === 'T1') {

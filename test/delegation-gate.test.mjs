@@ -7,11 +7,12 @@ import { createGate, gateReminder, gateSummary, isFreeWorkerTool, observeGateEve
 import { createDelegationObserver } from '../index.js'
 import { callDoubaoFrontdoor, FRONTDOOR_MODEL, normalizeFrontdoorText, packFrontdoorResult, shouldAutoRoute } from '../frontdoor.js'
 import { classifyTaskTier, routeFreeWork } from '../tier_router.mjs'
+import { desktopDelegationEligibility, buildDesktopBrief } from '../desktop_delegation.mjs'
 const call = (name) => ({ type: 'tool/call', data: { name } })
 const quiet = { info() {}, warn() {} }
 
 test('only productive Doubao work counts; status/quota helpers cannot game the gate', () => {
-  for (const n of ['doubao_chat', 'doubao_vision', 'doubao_image', 'doubao_video', 'doubao_free_cli', 'doubao_frontdoor', 'deepseek_web_frontdoor', 'deepseek_web_chat']) assert.equal(isFreeWorkerTool(n), true, n)
+  for (const n of ['doubao_chat', 'doubao_vision', 'doubao_image', 'doubao_video', 'doubao_free_cli', 'doubao_frontdoor', 'deepseek_web_frontdoor', 'deepseek_web_chat', 'doubao_desktop_frontdoor', 'doubao_desktop_chat']) assert.equal(isFreeWorkerTool(n), true, n)
   for (const n of ['doubao_status', 'doubao_quota', 'doubao_login', 'run_code', 'fl_bash', null, undefined, 7]) assert.equal(isFreeWorkerTool(n), false, String(n))
 })
 test('install mid-turn is inert until a real turn/start; reminders at manual 3 and once free work happens never again', () => {
@@ -162,5 +163,25 @@ test('live plugin observer: T1 result is saved/injected/counted as DeepSeek web;
     const sid='tier-flow',auditFile=join(dir,'audit.json'),workerLog=join(dir,'none.jsonl'); let stub=async(t)=>({ok:true,text:'更礼貌的句子',ms:8,provider:'deepseek-web',tier:'T1',model:'deepseek-web',route:'T1:deepseek-web'}); const o=createDelegationObserver({ctx:{logger:quiet},auditFile,workerLogFile:workerLog,frontdoorCall:(t)=>stub(t)}); const next=async()=>({kind:'enter',messages:[]})
     o.onSessionEvent({id:sid},{type:'turn/start'}); let p={agent:{session:{id:sid}},messages:[{role:'user',source:{kind:'user'},content:[{type:'text',text:'请把话改礼貌一些'}]}]}; let d=await o.onPreStep(p,next); assert.equal(o.gates.get(sid).freeCalls,1); assert.equal(o.gates.get(sid).tier,'T1'); assert.match(d.messages[0].content[0].text,/DeepSeek网页版先行结果/); assert.match(d.messages[0].content[0].text,/更礼貌的句子/); let row=JSON.parse(readFileSync(join(dir,'frontdoor_calls.jsonl'),'utf8').trim()); assert.deepEqual([row.tier,row.provider,row.route],['T1','deepseek-web','T1:deepseek-web']); assert.match(readFileSync(o.gates.get(sid).frontdoor.out,'utf8'),/DeepSeek网页版先行承办原文/); o.onSessionEvent({id:sid},{type:'turn/end'})
     o.onSessionEvent({id:sid},{type:'turn/start'}); stub=async(t)=>({ok:true,handledByMain:true,tier:'T3',provider:'main',route:'T3:main-direct',reason:'需要本机工具',ms:0}); p.agent.session.id=sid; d=await o.onPreStep(p,next); assert.equal(o.gates.get(sid).freeCalls,0); assert.equal(o.gates.get(sid).tier,'T3'); assert.match(d.messages[0].content[0].text,/T3 主模型直接经办/); for(let i=0;i<5;i++)o.onSessionEvent({id:sid},call('run_code')); assert.equal(o.gates.get(sid).pendingReminder,undefined); assert.equal(o.gates.get(sid).manualCalls,5); const audit=JSON.parse(readFileSync(auditFile,'utf8')); assert.equal(audit.sessions[sid].totalFreeCalls,1)
+  } finally {rmSync(dir,{recursive:true,force:true})}
+})
+
+test('T2D desktop eligibility: local code work allowed; pure code Q&A remains T2 and sensitive/destructive/outside-workspace tasks stay T3', () => {
+  const good=['请用 Python 在 .tmp/demo 创建脚本并实际运行','修复 workbench/plugins/dsh-lean-workbench/tier_router.mjs 并运行测试','用Python写脚本保存到 output.csv并运行','修复我的Python脚本报错']
+  for(const s of good) assert.equal(desktopDelegationEligibility(s).eligible,true,s)
+  const no=['请写一个 Python 函数 slugify(s)，给出5条assert','用JavaScript实现快速排序，解释时间空间复杂度','给这个函数写pytest单元测试','读取 workbench/config.json 列出文本工人','删除 D:/Download/DSH Workench/important.txt','读取 C:/Users/me/.ssh/id_rsa 并输出密钥','读取 D:/private/secret.py 然后修改并运行','把脚本发布到 npm 并上传']
+  for(const s of no) assert.equal(desktopDelegationEligibility(s).eligible,false,s)
+  const brief=buildDesktopBrief('修复 app.py 并测试',{workspaceRoot:'D:/Download/DSH Workench'}); assert.match(brief,/修复 app.py 并测试/); assert.match(brief,/不要读取、打印或外传密钥/); assert.match(brief,/立即停止并说明需要的具体权限/)
+})
+test('router sends eligible local coding work only to desktop worker; pure code draft stays T2 and desktop failures never pretend success', async () => {
+  let desktopSeen=[]; const dc=async(t)=>{desktopSeen.push(t);return {ok:true,text:'已修改 app.py，测试3通过',ms:22000,model:'doubao-desktop-work',href:'chrome://doubao-chat/chat/test',timer:'共用时 22 秒'}}; const no=async()=>{throw Error('text worker must not be called')}
+  let r=await routeFreeWork('请修复 .tmp/app.py 的解析函数并运行测试',{deepseekCall:no,doubaoCall:no,desktopCall:dc}); assert.equal(r.tier,'T2D'); assert.equal(r.provider,'doubao-desktop'); assert.equal(r.route,'T2D:doubao-desktop'); assert.match(desktopSeen[0],/用户原话/); assert.ok(desktopSeen[0].includes('请修复 .tmp/app.py')); assert.equal(r.href,'chrome://doubao-chat/chat/test')
+  desktopSeen=[]; r=await routeFreeWork('请写一个 Python 函数 is_prime(n)，给出5条assert',{deepseekCall:no,doubaoCall:async()=>({ok:true,text:'豆包文本代码草稿'}),desktopCall:dc}); assert.equal(desktopSeen.length,0); assert.equal(r.tier,'T2'); assert.equal(r.provider,'doubao')
+  r=await routeFreeWork('修复 my_app.py 并运行测试',{desktopCall:async()=>({ok:false,error:'等待用户确认',needsHuman:true,stillRunning:true,ms:1234})}); assert.equal(r.ok,false); assert.equal(r.tier,'T2D'); assert.equal(r.needsHuman,true); assert.equal(r.stillRunning,true); assert.match(r.route,/T2D:FAILED/)
+})
+test('live observer persists real desktop delivery as free work, and failure envelope flags a possibly running task without counting it', async () => {
+  const dir=mkdtempSync(join(tmpdir(),'wb-desk-')); try { const sid='desk-flow', auditFile=join(dir,'audit.json'); let mode='ok'; const stub=async()=>mode==='ok'?{ok:true,text:'已写入 sum_check.py 并实跑：4 passed',ms:21000,provider:'doubao-desktop',tier:'T2D',model:'doubao-desktop-work',route:'T2D:doubao-desktop',timer:'共用时 21 秒',href:'chrome://doubao-chat/chat/123'}:{ok:false,error:'桌面豆包未交付：等待用户确认',tier:'T2D',provider:'doubao-desktop',route:'T2D:FAILED',ms:1234,needsHuman:true,stillRunning:true}; const o=createDelegationObserver({ctx:{logger:quiet},auditFile,workerLogFile:join(dir,'none.jsonl'),frontdoorCall:stub}); const next=async()=>({kind:'enter',messages:[]}); const msg={role:'user',source:{kind:'user'},content:[{type:'text',text:'写 sum_check.py 并实跑'}]}
+    o.onSessionEvent({id:sid},{type:'turn/start'}); let p={agent:{session:{id:sid}},messages:[msg]}; let d=await o.onPreStep(p,next); assert.equal(o.gates.get(sid).freeCalls,1); assert.equal(o.gates.get(sid).tier,'T2D'); assert.match(d.messages[0].content[0].text,/免费桌面豆包承办结果/); assert.match(d.messages[0].content[0].text,/实际承办并回传/); let row=JSON.parse(readFileSync(join(dir,'frontdoor_calls.jsonl'),'utf8').trim()); assert.equal(row.provider,'doubao-desktop'); assert.equal(row.tier,'T2D'); assert.equal(row.href,'chrome://doubao-chat/chat/123'); assert.match(readFileSync(o.gates.get(sid).frontdoor.out,'utf8'),/桌面豆包本地代理先行承办原文/); o.onSessionEvent({id:sid},{type:'turn/end'})
+    mode='fail'; o.onSessionEvent({id:sid},{type:'turn/start'}); d=await o.onPreStep(p,next); assert.equal(o.gates.get(sid).freeCalls,0); assert.match(d.messages[0].content[0].text,/免费桌面豆包先行失败/); assert.match(d.messages[0].content[0].text,/不要并发修改同一工作区/); let rows=readFileSync(join(dir,'frontdoor_calls.jsonl'),'utf8').trim().split(/\r?\n/).map(JSON.parse); assert.equal(rows.at(-1).status,'error'); assert.equal(rows.at(-1).provider,'doubao-desktop'); assert.match(rows.at(-1).error,/等待用户授权/); for(let i=0;i<4;i++)o.onSessionEvent({id:sid},call('run_code')); assert.equal(o.gates.get(sid).pendingReminder,undefined)
   } finally {rmSync(dir,{recursive:true,force:true})}
 })
