@@ -43,12 +43,12 @@ if (-not $Python) {
   if (Test-Path $runs) { $found = Get-ChildItem -Path $runs -Filter python.exe -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Directory.Name -eq 'python' -and $_.Directory.Parent.Name -eq 'dependencies' } | Sort-Object @{Expression={if ($_.FullName -match 'primary') {0} else {1}}},FullName | Select-Object -First 1; if ($found) { $Python = $found.FullName } }
 }
 if (-not $Python) { $Python = 'python' }
-$Node = Get-ChildItem -Path (Join-Path $DshHome 'dsh-runtimes') -Filter node.exe -Recurse -ErrorAction SilentlyContinue | Sort-Object @{Expression={if ($_.FullName -match 'primary') {0} else {1}}},FullName | Select-Object -First 1
+$Node = Get-ChildItem -Path (Join-Path $DshHome 'dsh-runtimes') -Filter node.exe -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Directory.Name -eq 'bin' -and $_.Directory.Parent.Name -eq 'node' } | Sort-Object @{Expression={if ($_.FullName -match 'primary') {0} else {1}}},FullName | Select-Object -First 1
 if ($Node) { $NodeExe = $Node.FullName } else { $NodeExe = 'node' }
 
 # better-sidebar is the host that renders both native pages.
 if (-not $SkipBetterSidebar -and -not (Test-Path (Join-Path $Modules 'dsh-better-sidebar\package.json'))) {
-  $DepRoot = Split-Path (Split-Path $NodeExe -Parent) -Parent
+  $DepRoot = Split-Path (Split-Path (Split-Path $NodeExe -Parent) -Parent) -Parent
   $Pnpm = Join-Path $DepRoot 'pnpm\bin\pnpm.mjs'
   if (-not (Test-Path $Pnpm)) { Need 'dsh-better-sidebar is missing and bundled pnpm was not found; install it from the DSH plugin market, then rerun' }
   Write-Host 'Installing dsh-better-sidebar@0.35.1 ...'
@@ -92,8 +92,8 @@ New-Item -ItemType Directory -Force -Path $Ledger,(Split-Path $Db -Parent),$Deps
 if (-not $SkipVaultDeps) {
   Write-Host 'Installing pinned local embedding dependencies (may take several minutes) ...'
   Run $Python @('-m','pip','install','--disable-pip-version-check','--target',$Deps,'-r',(Join-Path $Req 'engine\requirements.txt'))
-  $oldPy = [string]$env:PYTHONPATH; $oldOff = [string]$env:HF_HUB_OFFLINE; $env:PYTHONPATH = $Deps; $env:HF_HUB_OFFLINE = '0'
-  try { Run $Python @((Join-Path $Req 'engine\context_vault.py'),'warmup') } finally { $env:PYTHONPATH = $oldPy; $env:HF_HUB_OFFLINE = $oldOff }
+  $oldPy = [string]$env:PYTHONPATH; $oldOff = [string]$env:HF_HUB_OFFLINE; $oldModels = [string]$env:WB_VAULT_MODELS; $oldDeps = [string]$env:WB_VAULT_DEPS; $env:PYTHONPATH = $Deps; $env:HF_HUB_OFFLINE = '0'; $env:WB_VAULT_MODELS = $Models; $env:WB_VAULT_DEPS = $Deps
+  try { Run $Python @((Join-Path $Req 'engine\context_vault.py'),'warmup') } finally { $env:PYTHONPATH = $oldPy; $env:HF_HUB_OFFLINE = $oldOff; $env:WB_VAULT_MODELS = $oldModels; $env:WB_VAULT_DEPS = $oldDeps }
 }
 
 if (-not $NoStart) {
