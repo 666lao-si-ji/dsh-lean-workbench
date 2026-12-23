@@ -1,0 +1,4 @@
+# Local LLM worker runtime: dependencies under .tools/llm, working baseline wheel under .tools/llm036
+# Baseline wheel verified on this machine (0.3.38 crashed with 0xc000001d):
+https://huggingface.co/datasets/AIencoder/llama-cpp-wheels/resolve/main/windows/x86_64/cpu/0.3.36/llama_cpp_python-0.3.36-py3-none-win_amd64.whl
+# Model: Qwen/Qwen2.5-0.5B-Instruct-GGUF qwen2.5-0.5b-instruct-q4_k_m.gguf (491400032 bytes)

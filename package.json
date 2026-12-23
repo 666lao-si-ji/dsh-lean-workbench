@@ -1,0 +1,55 @@
+{
+  "name": "dsh-lean-workbench",
+  "version": "0.2.0",
+  "description": "省钱工作台 DSH 原生 better-sidebar 页：本地模型/工具/场景/经验/上下文保险库控制台，自动拉起仅本机可访问的服务。",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "LICENSE",
+    "runtime"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "dsh": ">=0.3.0-rc.4",
+    "node": ">=24"
+  },
+  "peerDependencies": {
+    "dsh-better-sidebar": ">=0.35.0"
+  },
+  "peerDependenciesMeta": {
+    "dsh-better-sidebar": {
+      "optional": false
+    }
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/666lao-si-ji/dsh-lean-workbench.git"
+  }
+}

@@ -1,0 +1,3 @@
+- insert:
+    - id: lean-workbench
+      name: dsh-lean-workbench

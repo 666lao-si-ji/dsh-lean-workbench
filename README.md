@@ -1,0 +1,32 @@
+# dsh-lean-workbench · 省钱工作台
+
+给 DeepSeek Harness（DSH）用的本地优先、省 token 的劳务工作台。本仓库是公开框架；你的经验、场景、原始要求、检索索引、凭据与日志永远不进这里。
+
+## 它包含什么
+
+- `client.js`：一个真正的 **dsh-better-sidebar** 原生 Tab（不是 DSH 左栏按钮、不是浮层）：总览 / 模型军团 / 工具库 / 上下文保险库 / 场景与经验 / 体检。
+- `index.js`：幂等检查 `127.0.0.1:8788/api/health`；不存在时只为本机启动公开的 Python 标准库控制台。
+- `runtime/`：控制台源码 `control_center.py`、`wb.py`、`toolbox.py`、`context_vault.py` 与静态 UI。默认只监听回环地址，写操作需要每页随机会话令牌。
+- `install/`：给新机器上的助手读的安装说明和 PowerShell 安装器。
+
+## 安装
+
+在 DSH 里装好原生侧栏宿主 `dsh-better-sidebar@0.35.x` 后，把真实地址 `https://github.com/666lao-si-ji/dsh-lean-workbench` 作为 DSH 插件源安装。首次启动需要本机 Python 3.10+ 和能运行项目内 `runtime/control_center.py` 的解释器；若使用 DSH 随附 Python，可在 profile 的 `lean-workbench` 行写 `config.pythonPath`。
+
+新机器的推荐方式：直接对助手说一句：
+
+> 安装省钱工作台：读取 https://raw.githubusercontent.com/666lao-si-ji/dsh-lean-workbench/main/install/INSTALL.md 并按步骤完成，私人记忆不要公开。
+
+安装器将拉取本仓库及配套的 [dsh-requirement-memory](https://github.com/666lao-si-ji/dsh-requirement-memory)，把两个独立插件注册进当前 DSH profile，安装本地语义检索依赖并预热模型；私人副本是独立的 GitHub 私有仓库，公开脚本不包含也不上传你的数据。
+
+## 配置与隐私边界
+
+`lean-workbench` 的 profile 配置支持 `home`（默认 `~/.dsh-lean-workbench`）、`runtimeDir`、`pythonPath`、`dshHome`、`port`。运行时数据在 `home` 或克隆出来的 `app/workbench/data` 下；请把整个数据目录加入私人备份，不要提交到公开 fork。不要公开 `integrations.json`、`.env`、runtime 日志、原始对话索引或任何密钥。
+
+## 当前验证范围（诚实声明）
+
+在 Windows + DSH desktop + dsh-better-sidebar 0.35.1 的真实窗口中，本插件的 `lean-workbench:workbench` Tab 已注册并打开本地控制台。要求记忆作为另一个独立插件的 `lean-workbench:requirements` Tab 同时出现。公开副本做了路径去标识化与打包回归；**未在本机以外的全新物理机器上完成端到端重装验收**。豆包登录是第三方插件的账号态，不属于本仓库，不随包分发。
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。

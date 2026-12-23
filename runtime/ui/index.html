@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="wb-token" content="__WB_TOKEN__">
+  <title>省钱工作台 · 指挥中心</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div class="aurora aurora-a"></div>
+  <div class="aurora aurora-b"></div>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark"><span>¥</span></div>
+        <div><strong>省钱工作台</strong><small>COMMAND CENTER</small></div>
+      </div>
+      <div class="side-caption">控制台</div>
+      <nav class="nav" id="nav" aria-label="控制台导航">
+        <button class="nav-item active" data-action="goto" data-view="overview"><span class="nav-glyph">◈</span><span>总览</span></button>
+        <button class="nav-item" data-action="goto" data-view="models"><span class="nav-glyph">✦</span><span>模型军团</span><b id="navModels" class="nav-count">–</b></button>
+        <button class="nav-item" data-action="goto" data-view="tools"><span class="nav-glyph">⌘</span><span>工具库</span><b id="navTools" class="nav-count">–</b></button>
+        <button class="nav-item" data-action="goto" data-view="vault"><span class="nav-glyph">▥</span><span>上下文保险库</span><b id="navVault" class="nav-count">–</b></button>
+        <button class="nav-item" data-action="goto" data-view="memory"><span class="nav-glyph">▤</span><span>场景与经验</span></button>
+        <button class="nav-item" data-action="goto" data-view="system"><span class="nav-glyph">◎</span><span>运行与暂停</span></button>
+      </nav>
+      <div class="side-bottom">
+        <div class="side-caption">当前主代理</div>
+        <div class="agent-chip">
+          <div class="orb"><span></span></div>
+          <div><strong>DeepSeek V4.1 Flash</strong><small><i class="dot dot-live"></i>T2 · 最终验收负责人</small></div>
+        </div>
+        <div class="side-foot"><span class="pulse"></span>仅本机回环 · 127.0.0.1</div>
+        <div class="side-foot muted" id="lastSync">正在连接…</div>
+      </div>
+    </aside>
+
+    <main class="content-main">
+      <header class="topbar">
+        <div>
+          <div class="eyebrow" id="viewEyebrow">OVERVIEW</div>
+          <h1 id="viewTitle">指挥中心</h1>
+        </div>
+        <div class="top-actions">
+          <span class="token-pill" id="tokenPill" title="状态只在本机生成，这个页面不会调用云端模型">0 云端模型调用 · 本地只读状态</span>
+          <button class="btn btn-ghost" data-action="refresh" id="refreshBtn"><span class="refresh-glyph">↻</span> 刷新状态</button>
+        </div>
+      </header>
+      <div id="view" class="view">
+        <div class="loading-panel"><div class="loader"></div><p>正在读取你的模型、工具和记忆…</p></div>
+      </div>
+    </main>
+  </div>
+  <div id="modalRoot"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
