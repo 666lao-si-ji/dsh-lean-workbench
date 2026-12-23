@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process'
 import http from 'node:http'
 import { createGate, gateReminder, gateSummary, isFreeWorkerTool, observeGateEvent } from './delegation_gate.js'
 import { callDoubaoFrontdoor, packFrontdoorResult, shouldAutoRoute } from './frontdoor.js'
+import { routeFreeWork } from './tier_router.mjs'
 
 export const name = 'dsh-lean-workbench'
 export const version = '0.4.2'
@@ -37,7 +38,7 @@ function pickPython(config, home, dshData) {
 }
 
 /** Deterministic host telemetry. Pure classification lives in delegation_gate.js (Doubao draft, reviewed here). */
-export function createDelegationObserver({ ctx, auditFile, workerLogFile, logger = ctx?.logger, frontdoorCall = callDoubaoFrontdoor, frontdoorDir, frontdoorJournal, frontdoorTimeoutMs = 90000 } = {}) {
+export function createDelegationObserver({ ctx, auditFile, workerLogFile, logger = ctx?.logger, frontdoorCall = callDoubaoFrontdoor, frontdoorDir, frontdoorJournal, frontdoorTimeoutMs = 150000 } = {}) {
   const gates = new Map()
   let seenWorkerCalls = countDoubaoWorkerCalls(workerLogFile)
   const frontdoorDirectory = frontdoorDir || join(dirname(auditFile || '.'), 'frontdoor')
@@ -100,9 +101,9 @@ export function createDelegationObserver({ ctx, auditFile, workerLogFile, logger
       if (!normalized) return
       if (st.started && normalized.type === 'tool/call') syncCliWorkers(st)
       const result = observeGateEvent(st, normalized)
-      if (normalized.type === 'turn/start') st.frontdoor = null
+      if (normalized.type === 'turn/start') { st.frontdoor = null; st.tier = null }
       if (!result.changed && !result.finalize) return
-      if (result.remind) {
+      if (result.remind && st.tier !== 'T3') {
         st.pendingReminder = gateReminder(st)
         logger?.info?.('[dsh-lean-workbench] free-worker-first reminder session=%s turn=%d manual=%d', sid, st.turnSerial, st.manualCalls)
       }
@@ -120,26 +121,44 @@ export function createDelegationObserver({ ctx, auditFile, workerLogFile, logger
     if (!raw || typeof raw !== 'object') raw = { ok: false, error: '调用器没有返回结果' }
     const ms = Number.isFinite(Number(raw.ms)) ? Number(raw.ms) : (Date.now() - callStarted)
     const text = typeof raw.text === 'string' ? raw.text.trim() : ''
+    if (raw.handledByMain === true && raw.tier === 'T3') {
+      const reason = String(raw.reason || '任务需要本地工具或多步工程执行')
+      delete st.pendingReminder
+      st.tier = 'T3'
+      st.frontdoor = { ...pending, state: 'main-direct', tier: 'T3', provider: 'main', ms, reason, route: raw.route || 'T3:main-direct' }
+      appendFrontdoorJournal({ at: new Date().toISOString(), sessionId: st.sessionId, turnSerial: st.turnSerial, seq: pending.seq || 0, status: 'main-direct', tier: 'T3', provider: 'main', ms, promptChars: pending.promptChars, responseChars: 0, reason })
+      saveAudit(st)
+      logger?.info?.('[dsh-lean-workbench] tier T3 direct main session=%s turn=%d', st.sessionId, st.turnSerial)
+      return makeNotice(['【模型路由｜T3 主模型直接经办】自动分诊：' + reason + '。本轮不先消耗免费文字额度；请按用户原话直接用工具完成并验证。','（这是零模型分类结果；若实际只是普通文字问答，请修正路由经验，不要扩大手工处理范围。）'].join('\n'), '模型路由 T3：主模型直接经办', 'model-router-t3')
+    }
     if (raw.ok === true && text) {
+      const provider = raw.provider === 'deepseek-web' ? 'deepseek-web' : 'doubao'
+      const tier = raw.tier || (provider === 'deepseek-web' ? 'T1' : 'T2')
+      const modelName = String(raw.model || (provider === 'deepseek-web' ? 'deepseek-web' : 'doubao-auto'))
+      const toolName = provider === 'deepseek-web' ? 'deepseek_web_frontdoor' : 'doubao_frontdoor'
+      const who = provider === 'deepseek-web' ? 'DeepSeek网页版' : '豆包'
       let artifact = ''
       try {
         mkdirSync(frontdoorDirectory, { recursive: true })
         artifact = join(frontdoorDirectory, st.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_') + '-t' + st.turnSerial + '-s' + (pending.seq || 0) + '.md')
-        writeFileSync(artifact, ['# 免费豆包先行承办原文', '', '- 时间: ' + new Date().toISOString(), '- 会话: ' + st.sessionId, '- 轮次: ' + st.turnSerial, '- 模型: ' + String(raw.model || 'doubao-auto'), '- 耗时ms: ' + ms, '', text, ''].join('\n'), 'utf8')
+        writeFileSync(artifact, ['# ' + who + '先行承办原文', '', '- 时间: ' + new Date().toISOString(), '- 会话: ' + st.sessionId, '- 轮次: ' + st.turnSerial, '- 路由: ' + String(raw.route || tier + ':' + provider), '- 模型: ' + modelName, '- 耗时ms: ' + ms, ...(raw.fallbackReason ? ['- 前一通道失败原因: ' + raw.fallbackReason] : []), '', text, ''].join('\n'), 'utf8')
       } catch (err) { logger?.warn?.('[dsh-lean-workbench] frontdoor artifact write failed: %s', String(err?.message ?? err)) }
-      observeGateEvent(st, { type: 'tool/call', data: { name: 'doubao_frontdoor' } })
+      observeGateEvent(st, { type: 'tool/call', data: { name: toolName } })
       delete st.pendingReminder
-      st.frontdoor = { ...pending, state: 'done', ms, chars: text.length, out: artifact, model: raw.model || 'doubao-auto' }
-      appendFrontdoorJournal({ at: new Date().toISOString(), sessionId: st.sessionId, turnSerial: st.turnSerial, seq: pending.seq || 0, status: 'ok', ms, promptChars: pending.promptChars, responseChars: text.length, out: artifact, model: raw.model || 'doubao-auto' })
+      st.tier = tier
+      st.frontdoor = { ...pending, state: 'done', ms, chars: text.length, out: artifact, model: modelName, provider, tier, route: raw.route || tier + ':' + provider }
+      appendFrontdoorJournal({ at: new Date().toISOString(), sessionId: st.sessionId, turnSerial: st.turnSerial, seq: pending.seq || 0, status: 'ok', tier, provider, route: raw.route || tier + ':' + provider, ms, promptChars: pending.promptChars, responseChars: text.length, out: artifact, model: modelName, ...(raw.escalatedFrom ? { escalatedFrom: raw.escalatedFrom, fallbackReason: raw.fallbackReason } : {}) })
       saveAudit(st)
-      logger?.info?.('[dsh-lean-workbench] auto frontdoor free Doubao ok session=%s turn=%d ms=%d chars=%d', st.sessionId, st.turnSerial, ms, text.length)
-      return makeNotice(packFrontdoorResult({ ok: true, text, ms, artifact: artifact || '(原文暂存失败，见本次注入正文)' }), '免费豆包先行承办结果（自动派单，待主模型验收）', 'doubao-frontdoor')
+      logger?.info?.('[dsh-lean-workbench] auto frontdoor %s %s ok session=%s turn=%d ms=%d chars=%d route=%s', tier, provider, st.sessionId, st.turnSerial, ms, text.length, raw.route || '')
+      return makeNotice(packFrontdoorResult({ ok: true, text, ms, artifact: artifact || '(原文暂存失败，见本次注入正文)', provider, tier }), (provider === 'deepseek-web' ? 'DeepSeek网页版 T1 文字层结果（自动路由，待主模型验收）' : '免费豆包先行承办结果（自动路由，待主模型验收）'), provider === 'deepseek-web' ? 'deepseek-web-frontdoor' : 'doubao-frontdoor')
     }
-    const error = String(raw.error || '豆包返回空内容').slice(0, 300)
-    st.frontdoor = { ...pending, state: 'error', ms, error }
-    appendFrontdoorJournal({ at: new Date().toISOString(), sessionId: st.sessionId, turnSerial: st.turnSerial, seq: pending.seq || 0, status: 'error', ms, promptChars: pending.promptChars, responseChars: 0, error })
-    logger?.warn?.('[dsh-lean-workbench] auto frontdoor free Doubao failed session=%s turn=%d reason=%s', st.sessionId, st.turnSerial, error)
-    return makeNotice(packFrontdoorResult({ ok: false, error, ms }), '免费豆包先行失败：效果不佳信号，请主模型按降级规则处理', 'doubao-frontdoor-failed')
+    const provider = raw.provider === 'deepseek-web' ? 'deepseek-web' : 'doubao'
+    const tier = raw.tier || (provider === 'deepseek-web' ? 'T1' : 'T2')
+    const error = String(raw.error || '免费模型返回空内容').slice(0, 300)
+    st.frontdoor = { ...pending, state: 'error', ms, error, provider, tier, route: raw.route || tier + ':failed' }
+    appendFrontdoorJournal({ at: new Date().toISOString(), sessionId: st.sessionId, turnSerial: st.turnSerial, seq: pending.seq || 0, status: 'error', tier, provider, route: raw.route || '', ms, promptChars: pending.promptChars, responseChars: 0, error })
+    logger?.warn?.('[dsh-lean-workbench] auto frontdoor failed session=%s turn=%d tier=%s reason=%s', st.sessionId, st.turnSerial, tier, error)
+    return makeNotice(packFrontdoorResult({ ok: false, error, ms, provider, tier }), '免费模型先行失败：效果不佳信号，请主模型按升级规则处理', provider === 'deepseek-web' ? 'deepseek-web-frontdoor-failed' : 'doubao-frontdoor-failed')
   }
   async function onPreStep(payload, next) {
     // IMPORTANT: on the first claimed step, the user message may not yet have reached the session/event observer. Read the claimed payload directly.
@@ -193,9 +212,36 @@ function userMessageText(data) {
   if (!Array.isArray(content)) return ''
   return content.filter((part) => part && typeof part === 'object' && (part.type === 'text' || part.type === 'input_text') && typeof part.text === 'string').map((part) => part.text).join('\n')
 }
+/** Spawn the standalone logged-in DeepSeek web CDP worker. No cookie is read by this host process. */
+export function callDeepseekWebCli(text, { nodePath, scriptPath, timeoutMs = 150000, signal } = {}) {
+  return new Promise((resolve) => {
+    const started = Date.now()
+    if (!nodePath || !existsSync(nodePath)) { resolve({ ok: false, error: '找不到可用于 DeepSeek 网页工作线程的 Node', ms: 0, provider: 'deepseek-web', tier: 'T1' }); return }
+    if (!scriptPath || !existsSync(scriptPath)) { resolve({ ok: false, error: '找不到 workbench/tools/deepseek_web.mjs', ms: 0, provider: 'deepseek-web', tier: 'T1' }); return }
+    let out = ''; let err = ''; let settled = false
+    const child = spawn(nodePath, [scriptPath, '--timeout-ms', String(Math.max(1000, Number(timeoutMs) || 150000))], { cwd: dirname(dirname(scriptPath)), env: { ...process.env, PYTHONIOENCODING: 'utf-8' }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+    const finish = (r) => { if (settled) return; settled = true; clearTimeout(timer); try { signal?.removeEventListener?.('abort', onAbort) } catch {} resolve({ provider: 'deepseek-web', tier: 'T1', ms: Date.now() - started, ...r }) }
+    const onAbort = () => { try { child.kill() } catch {} ; finish({ ok: false, error: '主流程已中止' }) }
+    const timer = setTimeout(() => { try { child.kill() } catch {} ; finish({ ok: false, error: 'DeepSeek 网页工作线程超时' }) }, Math.max(1000, Number(timeoutMs) || 150000) + 8000)
+    if (signal?.aborted) { onAbort(); return } try { signal?.addEventListener?.('abort', onAbort, { once: true }) } catch {}
+    child.on('error', (e) => finish({ ok: false, error: '无法启动 DeepSeek 网页工作线程: ' + String(e?.message || e) }))
+    child.stdout.on('data', (chunk) => { out += chunk.toString('utf8'); if (out.length > 4000000) { try { child.kill() } catch {}; finish({ ok: false, error: 'DeepSeek 网页返回超出范围' }) } })
+    child.stderr.on('data', (chunk) => { err += chunk.toString('utf8'); if (err.length > 100000) err = err.slice(-50000) })
+    child.on('close', (code) => { try { const lines = out.trim().split(/\r?\n/).filter(Boolean); const data = JSON.parse(lines[lines.length - 1] || '{}'); if (data.ok === true && typeof data.text === 'string' && data.text.trim()) finish({ ok: true, text: data.text.trim(), ms: Number(data.ms) || Date.now() - started, model: 'deepseek-web', answerBlocks: data.answerBlocks, url: data.url, exitCode: code }); else finish({ ok: false, error: String(data.error || ('DeepSeek 网页工作线程异常退出 code=' + code + ' ' + err.slice(-180))).slice(0, 400), exitCode: code }) } catch (e) { finish({ ok: false, error: 'DeepSeek 网页工作线程无 JSON 结果: ' + String(e?.message || e).slice(0, 180) + ' ' + err.slice(-180), exitCode: code }) } })
+    try { child.stdin.end(String(text || '')) } catch (e) { finish({ ok: false, error: String(e?.message || e) }) }
+  })
+}
+function findNodeExecutable(config, dshData) {
+  const explicit = config.nodePath || process.env.WB_NODE_PATH
+  if (explicit && existsSync(explicit)) return explicit
+  const candidates = []
+  for (const base of [dshData, process.env.DSH_HOME, join(homedir(), '.dsh', 'data')].filter(Boolean)) { try { for (const id of readdirSync(join(base, 'dsh-runtimes'))) candidates.push(join(base, 'dsh-runtimes', id, 'dependencies', 'node', 'bin', 'node.exe')) } catch {} }
+  if (/node/i.test(process.execPath || '')) candidates.push(process.execPath)
+  return candidates.find((x) => existsSync(x)) || ''
+}
 function countDoubaoWorkerCalls(path) {
   if (!path) return 0
-  try { let n = 0; for (const line of readFileSync(path, 'utf8').split(/\r?\n/)) { if (!line.trim()) continue; try { const row = JSON.parse(line); if (row.provider === 'doubao-free' && row.status === 'ok' && !row.error) n++ } catch {} } return n } catch { return 0 }
+  try { let n = 0; for (const line of readFileSync(path, 'utf8').split(/\r?\n/)) { if (!line.trim()) continue; try { const row = JSON.parse(line); if ((row.provider === 'doubao-free' || row.provider === 'deepseek-web') && row.status === 'ok' && !row.error) n++ } catch {} } return n } catch { return 0 }
 }
 
 export function apply(ctx, rawConfig = {}) {
@@ -226,8 +272,12 @@ export function apply(ctx, rawConfig = {}) {
   const defaultAudit = existsSync(join(workbenchRoot, 'workbench', 'data')) ? join(runtimeDir, 'delegation_audit.json') : join(home, 'delegation_audit.json')
   const auditFile = config.delegationAuditFile || process.env.WB_DELEGATION_AUDIT || defaultAudit
   const workerLogFile = config.workerLogFile || process.env.WB_WORKER_CALLS_LOG || join(runtimeDir, 'worker_calls.jsonl')
-  const observer = createDelegationObserver({ ctx, auditFile, workerLogFile, logger: ctx?.logger ?? console, frontdoorCall: config.frontdoorCall || callDoubaoFrontdoor, frontdoorTimeoutMs: Number(config.frontdoorTimeoutMs) || 90000 })
-  try { mkdirSync(dirname(auditFile), { recursive: true }); appendFileSync(join(dirname(auditFile), 'delegation_gate_activations.jsonl'), JSON.stringify({ at: new Date().toISOString(), version: '0.4.2', pid: process.pid, autoFrontdoor: true }) + '\n', 'utf8') } catch {}
+  const frontdoorTimeoutMs = Number(config.frontdoorTimeoutMs) || 150000
+  const nodeForWeb = findNodeExecutable(config, dshData)
+  const deepseekScript = config.deepseekWebScript || join(workbenchRoot, 'workbench', 'tools', 'deepseek_web.mjs')
+  const tieredFrontdoor = config.frontdoorCall || ((text, options = {}) => routeFreeWork(text, { doubaoCall: callDoubaoFrontdoor, deepseekCall: (t, o) => callDeepseekWebCli(t, { nodePath: nodeForWeb, scriptPath: deepseekScript, timeoutMs: o?.timeoutMs ?? frontdoorTimeoutMs, signal: o?.signal }), timeoutMs: options.timeoutMs ?? frontdoorTimeoutMs, signal: options.signal, logger: ctx?.logger ?? console }))
+  const observer = createDelegationObserver({ ctx, auditFile, workerLogFile, logger: ctx?.logger ?? console, frontdoorCall: tieredFrontdoor, frontdoorTimeoutMs })
+  try { mkdirSync(dirname(auditFile), { recursive: true }); appendFileSync(join(dirname(auditFile), 'delegation_gate_activations.jsonl'), JSON.stringify({ at: new Date().toISOString(), version: '0.5.0', pid: process.pid, autoFrontdoor: true, tiers: ['T1:deepseek-web', 'T2:doubao', 'T3:main'] }) + '\n', 'utf8') } catch {}
   if (typeof ctx?.on === 'function' && typeof ctx?.effect === 'function') {
     ctx.effect(() => ctx.on('session/event', observer.onSessionEvent), 'dsh-lean-workbench: free-Doubao-first telemetry')
     ctx.effect(() => ctx.on('agent/pre-step', observer.onPreStep), 'dsh-lean-workbench: free-Doubao-first reminder')

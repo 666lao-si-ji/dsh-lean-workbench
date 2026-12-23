@@ -13,6 +13,8 @@ export const FREE_TOOL_NAMES = Object.freeze([
   'doubao_video',
   'doubao_free_cli', // main-agent QA: synthetic event for a successful wb.py worker ask --provider doubao-free call
   'doubao_frontdoor', // v0.4.0: successful automatic first-look call made by the host before main-model inference
+  'deepseek_web_frontdoor', // v0.5.0: productive T1 plain-text work delivered by logged-in DeepSeek web frontdoor
+  'deepseek_web_chat', // explicit manual T1 calls count too
 ]);
 
 // Main-agent QA: only productive model work counts. Status/quota/login helpers do not count as delegation.

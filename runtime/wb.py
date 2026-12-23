@@ -37,6 +37,9 @@ DEFAULT_CONFIG = {
     "dashboard_output": "dashboard.html",
     "workers": {
         "text": [
+            {"id": "deepseek-web", "label": "DeepSeek网页版（已登录，免费文字层首选）", "type": "deepseek-web", "enabled": True,
+             "script": "tools/deepseek_web.mjs", "node": "D:/Download/DSH/data/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node.exe", "model": "deepseek-web",
+             "cooldown_seconds": 0, "timeout_seconds": 150, "max_tokens": 4096, "daily_call_limit": 120, "max_prompt_chars": 6000},
             {"id": "doubao-free", "label": "豆包（本机免费中继，首选文本/代码/分析工人）", "type": "openai-compatible", "enabled": True,
              "base_url": "http://127.0.0.1:8793/v1/chat/completions", "model": "doubao-auto", "requires_key": False,
              "cooldown_seconds": 1, "timeout_seconds": 150, "max_tokens": 4096, "daily_call_limit": 120, "max_prompt_chars": 11000},
@@ -581,6 +584,12 @@ class Workbench:
                     issues.append("本地模型 Python 运行时不存在")
                 else:
                     details.append("%s 就绪" % provider.get("label", provider.get("id", "本地模型")))
+            elif kind == "deepseek-web":
+                script = self.root / provider.get("script", "tools/deepseek_web.mjs")
+                if not script.is_file() or not Path(provider.get("node", "")).is_file():
+                    issues.append("%s 需要可用的 Node 与网页工作线程脚本" % provider.get("id", "?"))
+                else:
+                    details.append("%s 脚本与 Node 就绪（已登录网页通道）" % provider.get("label", provider.get("id", "DeepSeek网页版")))
             elif kind == "pollinations-text":
                 if not provider.get("base_url") or not provider.get("model"):
                     issues.append("%s 配置不完整" % provider.get("id", "?"))
@@ -628,6 +637,10 @@ class Workbench:
     def provider_available(self, provider):
         if not provider.get("enabled", True):
             return False
+        if provider.get("type") == "deepseek-web":
+            node = Path(provider.get("node", ""))
+            script = self.root / provider.get("script", "tools/deepseek_web.mjs")
+            return bool(script.is_file() and node.is_file())
         if provider.get("type") == "local-llama":
             script = self.root / provider.get("script", "tools/local_llm.py")
             python = Path(os.environ.get("WB_LOCAL_LLM_PYTHON") or provider.get("python") or sys.executable)
@@ -668,6 +681,35 @@ class Workbench:
             raise WBError(str(data.get("error") or "本地模型异常退出"))
         data["content"] = str(data.get("content", "")).strip()
         return data
+
+    def _run_deepseek_web(self, provider, prompt, system, timeout):
+        script = self.root / provider.get("script", "tools/deepseek_web.mjs")
+        node = Path(provider.get("node", ""))
+        if not script.is_file() or not node.is_file():
+            raise WBError("DeepSeek 网页工作线程缺少脚本或 Node")
+        combined = ((str(system).strip() + chr(10) + chr(10)) if system else "") + prompt
+        env = dict(os.environ); env["PYTHONIOENCODING"] = "utf-8"
+        try:
+            proc = subprocess.run([str(node), str(script), "--timeout-ms", str(int(timeout * 1000))], input=combined, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=timeout + 10)
+        except subprocess.TimeoutExpired:
+            raise WBError("DeepSeek 网页答复超时")
+        except OSError as exc:
+            raise WBError("无法启动 DeepSeek 网页工作线程：%s" % exc)
+        lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
+        data = None
+        for line in reversed(lines):
+            try:
+                data = json.loads(line); break
+            except ValueError:
+                continue
+        if not isinstance(data, dict):
+            raise WBError("DeepSeek 网页工作线程无 JSON（exit %s）：%s" % (proc.returncode, (proc.stderr or proc.stdout or "")[-220:]))
+        if not data.get("ok") or proc.returncode != 0:
+            raise WBError(str(data.get("error") or "DeepSeek 网页调用失败"))
+        text = str(data.get("text", "")).strip()
+        if not text:
+            raise WBError("DeepSeek 网页返回空内容")
+        return {"content": text, "usage": {}, "latency_ms": data.get("ms"), "url": data.get("url") or ""}
 
     def resolve_provider(self, provider):
         resolved = dict(provider)
@@ -787,7 +829,10 @@ class Workbench:
         usage = {}
         error = None
         try:
-            if provider.get("type") == "local-llama":
+            if provider.get("type") == "deepseek-web":
+                result = self._run_deepseek_web(provider, prompt, system, chosen_timeout)
+                content = result["content"]; usage = result.get("usage") or {}
+            elif provider.get("type") == "local-llama":
                 local = self._run_local_llm(provider, prompt, system, chosen_tokens, chosen_timeout)
                 content = local["content"]
                 usage = local.get("usage") if isinstance(local.get("usage"), dict) else {}
@@ -1335,7 +1380,7 @@ def cmd_exp_retire(wb, args):
 
 
 def cmd_worker_list(wb, args):
-    print("免费模型工人（默认先派豆包做实质草稿/分析/审读；主代理验收）：")
+    print("免费模型工人（三级路由：DeepSeek网页做文字 → 豆包做复杂推理/草稿 → 主模型验收或接手）：")
     for provider in wb.text_providers():
         status, remaining = wb.worker_status(provider)
         if not provider.get("enabled", True):
@@ -1356,6 +1401,8 @@ def cmd_worker_list(wb, args):
             state_text = "上次失败已熔断，不自动重试"
         if provider.get("type") == "local-llama":
             mode = "本机离线 · 0 API token"
+        elif provider.get("type") == "deepseek-web":
+            mode = "已登录网页免费通道 · 不开API"
         elif provider.get("id") == "doubao-free":
             mode = "本机豆包中继 · 免费赠送额度 · 有限"
         elif not provider.get("api_key_env"):

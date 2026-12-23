@@ -6,11 +6,12 @@ import { join } from 'node:path'
 import { createGate, gateReminder, gateSummary, isFreeWorkerTool, observeGateEvent } from '../delegation_gate.js'
 import { createDelegationObserver } from '../index.js'
 import { callDoubaoFrontdoor, FRONTDOOR_MODEL, normalizeFrontdoorText, packFrontdoorResult, shouldAutoRoute } from '../frontdoor.js'
+import { classifyTaskTier, routeFreeWork } from '../tier_router.mjs'
 const call = (name) => ({ type: 'tool/call', data: { name } })
 const quiet = { info() {}, warn() {} }
 
 test('only productive Doubao work counts; status/quota helpers cannot game the gate', () => {
-  for (const n of ['doubao_chat', 'doubao_vision', 'doubao_image', 'doubao_video', 'doubao_free_cli', 'doubao_frontdoor']) assert.equal(isFreeWorkerTool(n), true, n)
+  for (const n of ['doubao_chat', 'doubao_vision', 'doubao_image', 'doubao_video', 'doubao_free_cli', 'doubao_frontdoor', 'deepseek_web_frontdoor', 'deepseek_web_chat']) assert.equal(isFreeWorkerTool(n), true, n)
   for (const n of ['doubao_status', 'doubao_quota', 'doubao_login', 'run_code', 'fl_bash', null, undefined, 7]) assert.equal(isFreeWorkerTool(n), false, String(n))
 })
 test('install mid-turn is inert until a real turn/start; reminders at manual 3 and once free work happens never again', () => {
@@ -142,4 +143,24 @@ test('FIRST claimed step only in payload.messages: Doubao completes before next(
 test('T0 normalizer removes relay-repeated tag prefix without a second model call', () => {
   const raw = '[豆包交接] status=DONE; tool_calls=0; need=无\n\n1. 午睡二十分钟。\n2. 起身[豆包交接] status=DONE; tool_calls=0; need=无\n\n1. 午睡二十分钟。\n2. 起身走动。\n验收要点：两条'
   const clean = normalizeFrontdoorText(raw); assert.equal(clean, '[豆包交接] status=DONE; tool_calls=0; need=无\n\n1. 午睡二十分钟。\n2. 起身走动。\n验收要点：两条'); assert.equal(normalizeFrontdoorText('普通回答 [豆包交接] 仅引用'), '普通回答 [豆包交接] 仅引用')
+})
+
+test('three-tier triage: plain text→DeepSeek web, more complex→Doubao, engineering/tools→main directly', () => {
+  for (const s of ['把这句话改得更礼貌','请给上班族三条简短建议','翻译这段产品说明','总结下面这篇文章的要点','写一段产品发布会开场白']) { const c=classifyTaskTier(s); assert.equal(c.tier,'T1',s); assert.equal(c.worker,'deepseek-web',s) }
+  for (const s of ['写一篇关于小狗的短故事','设计一个三天的旅游计划','写一段排序算法并解释']) { const c=classifyTaskTier(s); assert.equal(c.tier,'T2',s); assert.equal(c.worker,'doubao',s) }
+  for (const s of ['deep seek网页版也接入进来，之后文字类交给它','设计一个三层模型路由方案并写出核心代码','修复我的Python脚本报错','把PDF工程图转为CAD','帮我查一下明天南京天气','请读取当前工作台的 workbench/config.json，核对已启用的文本模型工人，输出它们的 id 和类型。只做只读检查，不改文件。','查看 D:/projects/app/README.md 并列出标题']) { const c=classifyTaskTier(s); assert.equal(c.tier,'T3',s); assert.equal(c.worker,'main',s) }
+})
+test('router calls only DeepSeek web for T1 success; falls back once to Doubao only on T1 transport failure', async () => {
+  const calls=[]; const ds=async(t)=>{calls.push('deepseek');return {ok:true,text:'DS文字成果',ms:12,model:'deepseek-web'}}; const db=async(t)=>{calls.push('doubao');return {ok:true,text:'豆包复杂成果',ms:21,model:'doubao-auto'}}
+  let r=await routeFreeWork('请把这句话润色一下：今天天气很好',{deepseekCall:ds,doubaoCall:db}); assert.deepEqual(calls,['deepseek']); assert.equal(r.tier,'T1'); assert.equal(r.provider,'deepseek-web'); assert.equal(r.route,'T1:deepseek-web'); assert.equal(r.text,'DS文字成果')
+  calls.length=0; r=await routeFreeWork('设计一个五步学习方案',{deepseekCall:ds,doubaoCall:db}); assert.deepEqual(calls,['doubao']); assert.equal(r.tier,'T2'); assert.equal(r.route,'T2:doubao')
+  calls.length=0; r=await routeFreeWork('帮我翻译这句话',{deepseekCall:async()=>{calls.push('deepseek');return {ok:false,error:'未登录',ms:3}},doubaoCall:db}); assert.deepEqual(calls,['deepseek','doubao']); assert.equal(r.ok,true); assert.equal(r.tier,'T2'); assert.equal(r.provider,'doubao'); assert.equal(r.route,'T1_FAILED→T2:doubao'); assert.match(r.fallbackReason,/未登录/)
+  calls.length=0; r=await routeFreeWork('把PDF工程图转为CAD',{deepseekCall:ds,doubaoCall:db}); assert.deepEqual(calls,[]); assert.equal(r.handledByMain,true); assert.equal(r.tier,'T3'); assert.equal(r.provider,'main')
+})
+test('live plugin observer: T1 result is saved/injected/counted as DeepSeek web; T3 is handed straight to main with no free call and no nag reminder', async () => {
+  const dir=mkdtempSync(join(tmpdir(),'wb-tiers-')); try {
+    const sid='tier-flow',auditFile=join(dir,'audit.json'),workerLog=join(dir,'none.jsonl'); let stub=async(t)=>({ok:true,text:'更礼貌的句子',ms:8,provider:'deepseek-web',tier:'T1',model:'deepseek-web',route:'T1:deepseek-web'}); const o=createDelegationObserver({ctx:{logger:quiet},auditFile,workerLogFile:workerLog,frontdoorCall:(t)=>stub(t)}); const next=async()=>({kind:'enter',messages:[]})
+    o.onSessionEvent({id:sid},{type:'turn/start'}); let p={agent:{session:{id:sid}},messages:[{role:'user',source:{kind:'user'},content:[{type:'text',text:'请把话改礼貌一些'}]}]}; let d=await o.onPreStep(p,next); assert.equal(o.gates.get(sid).freeCalls,1); assert.equal(o.gates.get(sid).tier,'T1'); assert.match(d.messages[0].content[0].text,/DeepSeek网页版先行结果/); assert.match(d.messages[0].content[0].text,/更礼貌的句子/); let row=JSON.parse(readFileSync(join(dir,'frontdoor_calls.jsonl'),'utf8').trim()); assert.deepEqual([row.tier,row.provider,row.route],['T1','deepseek-web','T1:deepseek-web']); assert.match(readFileSync(o.gates.get(sid).frontdoor.out,'utf8'),/DeepSeek网页版先行承办原文/); o.onSessionEvent({id:sid},{type:'turn/end'})
+    o.onSessionEvent({id:sid},{type:'turn/start'}); stub=async(t)=>({ok:true,handledByMain:true,tier:'T3',provider:'main',route:'T3:main-direct',reason:'需要本机工具',ms:0}); p.agent.session.id=sid; d=await o.onPreStep(p,next); assert.equal(o.gates.get(sid).freeCalls,0); assert.equal(o.gates.get(sid).tier,'T3'); assert.match(d.messages[0].content[0].text,/T3 主模型直接经办/); for(let i=0;i<5;i++)o.onSessionEvent({id:sid},call('run_code')); assert.equal(o.gates.get(sid).pendingReminder,undefined); assert.equal(o.gates.get(sid).manualCalls,5); const audit=JSON.parse(readFileSync(auditFile,'utf8')); assert.equal(audit.sessions[sid].totalFreeCalls,1)
+  } finally {rmSync(dir,{recursive:true,force:true})}
 })

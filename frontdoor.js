@@ -20,11 +20,14 @@ export const FRONTDOOR_SYSTEM = [
 ].join('\n')
 
 /** Build the entire main-model handoff. The main model only accepts/corrects; it is not asked to redo the plan. */
-export function packFrontdoorResult({ ok, text, ms, artifact, error }) {
+export function packFrontdoorResult({ ok, text, ms, artifact, error, provider = 'doubao', tier = 'T2' }) {
   if (!ok) {
     const why = String(error || '未知错误').slice(0, 300)
-    return '[免费豆包先行失败] 自动前台未取得可用结果（' + why + '，' + ms + 'ms）。这是效果不佳时的降级信号：请先判断能否用一次简短返工或零成本工具补救；不要声称已调用成功。'
+    const who = provider === 'deepseek-web' ? 'DeepSeek网页版' : '豆包'
+    if (provider === 'doubao') return '[免费豆包先行失败] 自动前台未取得可用结果（' + why + '，' + ms + 'ms）。这是效果不佳时的降级信号：请先判断能否用一次简短返工或零成本工具补救；不要声称已调用成功。'
+    return '[免费' + who + '先行失败] 自动前台未取得可用结果（' + why + '，' + ms + 'ms）。这是效果不佳时的降级信号：请按路由规则升级或诊断；不要声称已调用成功。'
   }
+  if (provider === 'deepseek-web') return ['【DeepSeek网页版先行结果｜自动前台｜T1 文字层】','主模型无需重新拆解：以下由已登录的 DeepSeek 网页版免费通道在付费主模型首次推理前产出，原文已留存：' + artifact,'只做验收：①满足用户诉求→直接采用、做必要格式/事实小修并交付，不重写拆解；②具体不合格→只诊断缺口，先按相同任务回派或升级豆包一次，仍不合格才自行处理；③DeepSeek网页版是纯文本问答、不能操作你的本地文件，其“已测试/已保存”式自述不算事实。','--- DeepSeek网页版原文开始 ---',text.trim(),'--- DeepSeek网页版原文结束 ---'].join('\n')
   return ['【免费豆包先行承办结果｜自动前台】','主模型无需重新拆解：以下由免费豆包在付费主模型首次推理前自主分析并产出，原文已留存：' + artifact,'只做验收：①满足用户诉求→直接机械落地必要格式/本地执行并验收交付，不重写拆解；②具体不合格→只诊断缺口并回派豆包，仍不合格才自行处理；③豆包是纯文本模型，其“已测试/已保存”式自述不算事实。','--- 豆包原文开始 ---',text.trim(),'--- 豆包原文结束 ---'].join('\n')
 }
 
