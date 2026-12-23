@@ -145,10 +145,10 @@ test('T0 normalizer removes relay-repeated tag prefix without a second model cal
   const clean = normalizeFrontdoorText(raw); assert.equal(clean, '[豆包交接] status=DONE; tool_calls=0; need=无\n\n1. 午睡二十分钟。\n2. 起身走动。\n验收要点：两条'); assert.equal(normalizeFrontdoorText('普通回答 [豆包交接] 仅引用'), '普通回答 [豆包交接] 仅引用')
 })
 
-test('three-tier triage: plain text→DeepSeek web, more complex→Doubao, engineering/tools→main directly', () => {
+test('three-tier triage: plain text→DeepSeek web, plans and code drafts→Doubao, local execution/full project delivery→main directly', () => {
   for (const s of ['把这句话改得更礼貌','请给上班族三条简短建议','翻译这段产品说明','总结下面这篇文章的要点','写一段产品发布会开场白']) { const c=classifyTaskTier(s); assert.equal(c.tier,'T1',s); assert.equal(c.worker,'deepseek-web',s) }
-  for (const s of ['写一篇关于小狗的短故事','设计一个三天的旅游计划','写一段排序算法并解释']) { const c=classifyTaskTier(s); assert.equal(c.tier,'T2',s); assert.equal(c.worker,'doubao',s) }
-  for (const s of ['deep seek网页版也接入进来，之后文字类交给它','设计一个三层模型路由方案并写出核心代码','修复我的Python脚本报错','把PDF工程图转为CAD','帮我查一下明天南京天气','请读取当前工作台的 workbench/config.json，核对已启用的文本模型工人，输出它们的 id 和类型。只做只读检查，不改文件。','查看 D:/projects/app/README.md 并列出标题']) { const c=classifyTaskTier(s); assert.equal(c.tier,'T3',s); assert.equal(c.worker,'main',s) }
+  for (const s of ['写一篇关于小狗的短故事','设计一个三天的旅游计划','写一段排序算法并解释','请写一个Python函数 is_prime(n)，给出三个示例并说明。','用JavaScript实现快速排序，解释时间空间复杂度。','给这个 SQL 查询加注释：select dept, avg(sal) from emp group by dept','这段Python为什么报TypeError: cannot unpack non-iterable int object？','给这个函数写pytest单元测试：def add(a,b): return a+b','设计一个三层路由方案并写出核心代码']) { const c=classifyTaskTier(s); assert.equal(c.tier,'T2',s); assert.equal(c.worker,'doubao',s) }
+  for (const s of ['deep seek网页版也接入进来，之后文字类交给它','修复我的Python脚本报错','在我当前项目里实现一个新的T1路由并跑测试','把PDF工程图转为CAD','帮我查一下明天南京天气','请读取当前工作台的 workbench/config.json，核对已启用的文本模型工人，输出它们的 id 和类型。只做只读检查，不改文件。','查看 D:/projects/app/README.md 并列出标题']) { const c=classifyTaskTier(s); assert.equal(c.tier,'T3',s); assert.equal(c.worker,'main',s) }
 })
 test('router calls only DeepSeek web for T1 success; falls back once to Doubao only on T1 transport failure', async () => {
   const calls=[]; const ds=async(t)=>{calls.push('deepseek');return {ok:true,text:'DS文字成果',ms:12,model:'deepseek-web'}}; const db=async(t)=>{calls.push('doubao');return {ok:true,text:'豆包复杂成果',ms:21,model:'doubao-auto'}}

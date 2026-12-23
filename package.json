@@ -1,7 +1,7 @@
 {
   "name": "dsh-lean-workbench",
-  "version": "0.5.0",
-  "description": "省钱工作台原生侧栏与三级免费路由：文字先交已登录DeepSeek网页版，较复杂交豆包，工程/工具任务才唤醒付费主模型；含自动前台、提醒与审计。",
+  "version": "0.5.1",
+  "description": "省钱工作台原生侧栏与三级免费路由：文字先交已登录DeepSeek网页版，方案及可独立验收的代码草稿交豆包，实际本机执行/工程落地才唤醒付费主模型。",
   "license": "MIT",
   "type": "module",
   "main": "./index.js",
