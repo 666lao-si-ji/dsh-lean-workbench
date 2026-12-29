@@ -1,4 +1,4 @@
-/** DeepSeek web (logged-in account) text worker via a dedicated local headless Edge + CDP. No API key and no cookie printing. */
+/** DeepSeek web (logged-in account) text worker via a dedicated local Edge + CDP. No API key and no cookie printing. */
 import { existsSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
@@ -17,13 +17,22 @@ async function cdpJSON(pathname, timeoutMs = 1200) {
 export async function deepseekWebStatus() {
   try { const v = await cdpJSON('/json/version'); const targets = await cdpJSON('/json'); const page = targets.find((x) => x.type === 'page' && String(x.url).startsWith(DEEPSEEK_WEB_URL)); return { browserUp: true, pageReady: Boolean(page), profileExists: existsSync(PROFILE), version: v.Browser || 'Edge' } } catch (err) { return { browserUp: false, pageReady: false, profileExists: existsSync(PROFILE), error: String(err?.message || err) } }
 }
+/** Launch arguments for the dedicated real (non-headless) Edge window.
+ * DeepSeek returns CloudFront 403 to authenticated headless Edge; a normal
+ * window using this isolated profile works and is reused when already open.
+ */
+export function deepseekBrowserArgs({ profile = PROFILE, port = DEEPSEEK_WEB_PORT } = {}) {
+  return ['--remote-debugging-port=' + port, '--remote-allow-origins=*', '--user-data-dir=' + profile, '--profile-directory=Default', '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--window-size=1280,1100', DEEPSEEK_WEB_URL]
+}
+
 export async function ensureDeepSeekBrowser({ timeoutMs = 20000 } = {}) {
   let up = false; try { await cdpJSON('/json/version'); up = true } catch {}
   if (up) return { launched: false }
   if (!existsSync(PROFILE)) throw Error('缺少专用 DeepSeek 网页浏览器配置；需先登录或建立本地私有配置')
   if (!existsSync(EDGE)) throw Error('找不到 Microsoft Edge：' + EDGE)
-  const args = ['--headless=new', '--remote-debugging-port=' + DEEPSEEK_WEB_PORT, '--remote-allow-origins=*', '--user-data-dir=' + PROFILE, '--profile-directory=Default', '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--window-size=1280,1100', DEEPSEEK_WEB_URL]
-  const child = spawn(EDGE, args, { detached: true, stdio: 'ignore', windowsHide: true }); child.unref()
+  // A real visible window avoids the CDN's headless-only 403; reuse it on later calls.
+  const args = deepseekBrowserArgs()
+  const child = spawn(EDGE, args, { detached: true, stdio: 'ignore', windowsHide: false }); child.unref()
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) { await sleep(400); try { const targets = await cdpJSON('/json'); if (targets.some((x) => x.type === 'page' && String(x.url).startsWith(DEEPSEEK_WEB_URL))) return { launched: true, pid: child.pid } } catch {} }
   throw Error('DeepSeek 网页工作线程未在限定时间就绪')

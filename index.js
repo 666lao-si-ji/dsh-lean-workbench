@@ -11,7 +11,7 @@ import { callDoubaoFrontdoor, packFrontdoorResult, shouldAutoRoute } from './fro
 import { routeFreeWork } from './tier_router.mjs'
 
 export const name = 'dsh-lean-workbench'
-export const version = '0.7.0'
+export const version = '0.7.1'
 const PLUGIN_ROOT = dirname(fileURLToPath(import.meta.url))
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 function sessionIdOf(value) {
@@ -312,7 +312,7 @@ export function apply(ctx, rawConfig = {}) {
   const desktopCall = config.desktopWorker === false ? undefined : (t, o) => callDoubaoDesktopCli(t, { nodePath: nodeForWeb, scriptPath: doubaoDesktopScript, timeoutMs: o?.timeoutMs ?? desktopTimeoutMs, signal: o?.signal })
   const tieredFrontdoor = config.frontdoorCall || ((text, options = {}) => routeFreeWork(text, { doubaoCall: callDoubaoFrontdoor, deepseekCall: (t, o) => callDeepseekWebCli(t, { nodePath: nodeForWeb, scriptPath: deepseekScript, timeoutMs: o?.timeoutMs ?? frontdoorTimeoutMs, signal: o?.signal }), desktopCall, workspaceRoot, desktopTimeoutMs, timeoutMs: options.timeoutMs ?? frontdoorTimeoutMs, signal: options.signal, logger: ctx?.logger ?? console }))
   const observer = createDelegationObserver({ ctx, auditFile, workerLogFile, logger: ctx?.logger ?? console, frontdoorCall: tieredFrontdoor, frontdoorTimeoutMs })
-  try { mkdirSync(dirname(auditFile), { recursive: true }); appendFileSync(join(dirname(auditFile), 'delegation_gate_activations.jsonl'), JSON.stringify({ at: new Date().toISOString(), version: '0.7.0', pid: process.pid, autoFrontdoor: true, tiers: ['T1:deepseek-web', 'T2:doubao', 'T2D:doubao-desktop', 'T3:main'], codeDrafts: 'T2-doubao', desktopAgentAutoRouted: config.desktopWorker !== false, desktopTimeoutMs }) + '\n', 'utf8') } catch {}
+  try { mkdirSync(dirname(auditFile), { recursive: true }); appendFileSync(join(dirname(auditFile), 'delegation_gate_activations.jsonl'), JSON.stringify({ at: new Date().toISOString(), version: '0.7.1', pid: process.pid, autoFrontdoor: true, tiers: ['T1:deepseek-web', 'T2:doubao', 'T2D:doubao-desktop', 'T3:main'], codeDrafts: 'T2-doubao', desktopAgentAutoRouted: config.desktopWorker !== false, desktopTimeoutMs }) + '\n', 'utf8') } catch {}
   if (typeof ctx?.on === 'function' && typeof ctx?.effect === 'function') {
     ctx.effect(() => ctx.on('session/event', observer.onSessionEvent), 'dsh-lean-workbench: free-Doubao-first telemetry')
     ctx.effect(() => ctx.on('agent/pre-step', observer.onPreStep), 'dsh-lean-workbench: free-Doubao-first reminder')
