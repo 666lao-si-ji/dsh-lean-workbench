@@ -11,7 +11,7 @@ import { callDoubaoFrontdoor, packFrontdoorResult, shouldAutoRoute } from './fro
 import { routeFreeWork } from './tier_router.mjs'
 
 export const name = 'dsh-lean-workbench'
-export const version = '0.4.2'
+export const version = '0.7.0'
 const PLUGIN_ROOT = dirname(fileURLToPath(import.meta.url))
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 function sessionIdOf(value) {
@@ -253,13 +253,23 @@ export function callDoubaoDesktopCli(text, { nodePath, scriptPath, timeoutMs = 3
     try { child.stdin.end(String(text || '')) } catch (e) { finish({ ok: false, error: String(e?.message || e), stillRunning: true }) }
   })
 }
-function findNodeExecutable(config, dshData) {
+export function nodeExecutableCandidates({ config = {}, dshData, execPath = process.execPath, platform = process.platform } = {}) {
   const explicit = config.nodePath || process.env.WB_NODE_PATH
-  if (explicit && existsSync(explicit)) return explicit
   const candidates = []
-  for (const base of [dshData, process.env.DSH_HOME, join(homedir(), '.dsh', 'data')].filter(Boolean)) { try { for (const id of readdirSync(join(base, 'dsh-runtimes'))) candidates.push(join(base, 'dsh-runtimes', id, 'dependencies', 'node', 'bin', 'node.exe')) } catch {} }
-  if (/node/i.test(process.execPath || '')) candidates.push(process.execPath)
-  return candidates.find((x) => existsSync(x)) || ''
+  if (explicit) candidates.push(explicit)
+  const nodeBin = join('bin', platform === 'win32' ? 'node.exe' : 'node')
+  for (const base of [dshData, config.dshHome, process.env.DSH_HOME, process.env.WB_DSH_DATA_DIR, join(homedir(), '.dsh', 'data')].filter(Boolean)) {
+    try { for (const id of readdirSync(join(base, 'dsh-runtimes'))) candidates.push(join(base, 'dsh-runtimes', id, 'dependencies', 'node', nodeBin)) } catch {}
+  }
+  // DSH Desktop bundles its own Node runtime beside the app exe. This path does
+  // not depend on DSH_HOME being inherited from the root launcher.
+  if (execPath) candidates.push(join(dirname(execPath), 'resources', 'runtime', 'primary-runtime', 'dependencies', 'node', nodeBin))
+  if (/node/i.test(execPath || '')) candidates.push(execPath)
+  return [...new Set(candidates)]
+}
+/** Resolve the bundled Node used by T1/T2D workers, falling back to Desktop's own runtime. */
+export function findNodeExecutable(config, dshData) {
+  return nodeExecutableCandidates({ config, dshData }).find((x) => existsSync(x)) || ''
 }
 function countDoubaoWorkerCalls(path) {
   if (!path) return 0
@@ -302,7 +312,7 @@ export function apply(ctx, rawConfig = {}) {
   const desktopCall = config.desktopWorker === false ? undefined : (t, o) => callDoubaoDesktopCli(t, { nodePath: nodeForWeb, scriptPath: doubaoDesktopScript, timeoutMs: o?.timeoutMs ?? desktopTimeoutMs, signal: o?.signal })
   const tieredFrontdoor = config.frontdoorCall || ((text, options = {}) => routeFreeWork(text, { doubaoCall: callDoubaoFrontdoor, deepseekCall: (t, o) => callDeepseekWebCli(t, { nodePath: nodeForWeb, scriptPath: deepseekScript, timeoutMs: o?.timeoutMs ?? frontdoorTimeoutMs, signal: o?.signal }), desktopCall, workspaceRoot, desktopTimeoutMs, timeoutMs: options.timeoutMs ?? frontdoorTimeoutMs, signal: options.signal, logger: ctx?.logger ?? console }))
   const observer = createDelegationObserver({ ctx, auditFile, workerLogFile, logger: ctx?.logger ?? console, frontdoorCall: tieredFrontdoor, frontdoorTimeoutMs })
-  try { mkdirSync(dirname(auditFile), { recursive: true }); appendFileSync(join(dirname(auditFile), 'delegation_gate_activations.jsonl'), JSON.stringify({ at: new Date().toISOString(), version: '0.6.0', pid: process.pid, autoFrontdoor: true, tiers: ['T1:deepseek-web', 'T2:doubao', 'T2D:doubao-desktop', 'T3:main'], codeDrafts: 'T2-doubao', desktopAgentAutoRouted: config.desktopWorker !== false, desktopTimeoutMs }) + '\n', 'utf8') } catch {}
+  try { mkdirSync(dirname(auditFile), { recursive: true }); appendFileSync(join(dirname(auditFile), 'delegation_gate_activations.jsonl'), JSON.stringify({ at: new Date().toISOString(), version: '0.7.0', pid: process.pid, autoFrontdoor: true, tiers: ['T1:deepseek-web', 'T2:doubao', 'T2D:doubao-desktop', 'T3:main'], codeDrafts: 'T2-doubao', desktopAgentAutoRouted: config.desktopWorker !== false, desktopTimeoutMs }) + '\n', 'utf8') } catch {}
   if (typeof ctx?.on === 'function' && typeof ctx?.effect === 'function') {
     ctx.effect(() => ctx.on('session/event', observer.onSessionEvent), 'dsh-lean-workbench: free-Doubao-first telemetry')
     ctx.effect(() => ctx.on('agent/pre-step', observer.onPreStep), 'dsh-lean-workbench: free-Doubao-first reminder')

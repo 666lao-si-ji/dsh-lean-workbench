@@ -1,6 +1,8 @@
-# dsh-lean-workbench v0.6.0
+# dsh-lean-workbench v0.7.0
 
 DSH 原生侧栏「省钱工作台」：按任务难度先找免费通道，并保留主模型验收与付费兜底。发布包是框架；账号登录态、个人记忆、运行日志不入库。
+
+> **v0.7.0 · DSH 0.4 适配**：面向 DeepSeek Harness Desktop `0.4.0-rc.2`（Electron 44.11.5 / 内置 Node 24.22.3）与 `dsh-better-sidebar 0.37.0`；`engines.dsh` 为 `>=0.4.0-rc.2 <0.5.0`。T1/T2D 的 Node 查找新增 DSH Desktop 自带运行时路径，不再依赖必须从根启动器继承 `DSH_HOME`；显式 `nodePath` / `dshHome` 配置继续受支持。
 
 ## 路由
 
