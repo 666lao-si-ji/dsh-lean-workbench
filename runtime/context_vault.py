@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import importlib.util
 import json
 import math
 import os
@@ -41,6 +42,7 @@ CHUNK_OVERLAP = 72
 RRF_SEMANTIC_WEIGHT = 0.65
 RRF_LEXICAL_WEIGHT = 0.35
 _CLI_ARGV = None
+REQUIRED_RUNTIME_MODULES = ("zstandard", "numpy", "fastembed", "onnxruntime")
 CJK_RUN = re.compile(r"[\u3400-\u9fff]+")
 ASCII_TOKEN = re.compile(r"[a-z0-9][a-z0-9_.-]*")
 
@@ -69,11 +71,50 @@ def find_bundled_python() -> str:
     explicit = os.environ.get("WB_VAULT_PYTHON")
     if explicit and Path(explicit).is_file():
         return explicit
-    candidates = glob.glob(str(dsh_data_dir() / "dsh-runtimes" / "*" / "dependencies" / "python" / "python.exe"))
+    base = dsh_data_dir() / "dsh-runtimes"
+    if os.name == "nt":
+        patterns = ("*/dependencies/python/python.exe", "*/dependencies/python/bin/python.exe")
+    else:
+        patterns = ("*/dependencies/python/bin/python3", "*/dependencies/python/bin/python3.*", "*/dependencies/python/bin/python")
+    candidates = []
+    for pattern in patterns:
+        for candidate in glob.glob(str(base / pattern)):
+            path = Path(candidate)
+            if not path.is_file():
+                continue
+            if os.name != "nt" and not os.access(str(path), os.X_OK):
+                continue
+            candidates.append(str(path))
+        if candidates:
+            break
     if not candidates:
         return ""
     candidates.sort(key=lambda p: (0 if "primary" in p.lower() else 1, len(p)))
     return candidates[0]
+
+
+def runtime_deps_status() -> dict:
+    """只检查依赖模块能否被定位；不导入重型运行时、不加载模型、不触网。"""
+    missing = []
+    deps = str(DEPS_DIR)
+    added = False
+    try:
+        if DEPS_DIR.is_dir() and deps not in sys.path:
+            sys.path.insert(0, deps)
+            added = True
+        for name in REQUIRED_RUNTIME_MODULES:
+            try:
+                if importlib.util.find_spec(name) is None:
+                    missing.append(name)
+            except (ImportError, ValueError, AttributeError):
+                missing.append(name)
+    finally:
+        if added:
+            try:
+                sys.path.remove(deps)
+            except ValueError:
+                pass
+    return {"ok": not missing, "missing": missing}
 
 
 def ensure_runtime() -> None:
@@ -85,12 +126,12 @@ def ensure_runtime() -> None:
     except ModuleNotFoundError:
         pass
     if os.environ.get("WB_VAULT_REEXEC") == "1":
-        raise RuntimeError("保险库依赖不可用：请确认 .tools/vault-deps 与 .tools/vault-models 存在")
+        raise RuntimeError("保险库依赖不可用：请确认依赖目录 %s 与模型缓存 %s 存在，或设置 WB_VAULT_DEPS / WB_VAULT_MODELS" % (DEPS_DIR, MODEL_CACHE))
     py = find_bundled_python()
     if not py:
-        raise RuntimeError("找不到 DSH 随附 Python 3.12；设置 WB_VAULT_PYTHON 后重试")
+        raise RuntimeError("找不到 DSH 随附 Python（已检查 %s）；设置 WB_VAULT_PYTHON 后重试" % (dsh_data_dir() / "dsh-runtimes"))
     if not DEPS_DIR.is_dir():
-        raise RuntimeError("本地依赖未安装：缺少 .tools/vault-deps")
+        raise RuntimeError("本地依赖未安装：缺少 %s；请把 engine/requirements.txt 安装到该目录，或设置 WB_VAULT_DEPS 指向已有依赖目录" % DEPS_DIR)
     env = dict(os.environ)
     env["WB_VAULT_REEXEC"] = "1"
     old = env.get("PYTHONPATH", "")
@@ -139,18 +180,37 @@ def connect() -> sqlite3.Connection:
 
 
 def model_is_cached() -> bool:
+    """缓存里需有超过 1MB 且带配置/分词器文件的 ONNX；避免把无关或残缺文件当作模型就绪。"""
     try:
-        return any(p.stat().st_size > 1_000_000 for p in MODEL_CACHE.rglob("*.onnx"))
+        for candidate in MODEL_CACHE.rglob("*.onnx"):
+            try:
+                if candidate.stat().st_size <= 1_000_000:
+                    continue
+                sibling_names = {entry.name.lower() for entry in candidate.parent.iterdir() if entry.is_file()}
+                if "config.json" in sibling_names or "tokenizer.json" in sibling_names or any("tokenizer" in name for name in sibling_names):
+                    return True
+            except OSError:
+                continue
     except OSError:
-        return False
+        pass
+    return False
+
+
+def readonly_uri(path: Path) -> str:
+    """SQLite 只读 URI；对空格、#、?、% 等路径字符做标准 URI 编码。"""
+    return Path(os.path.abspath(str(path))).as_uri() + "?mode=ro"
 
 
 def status_snapshot() -> dict:
     """纯标准库、不加载模型、不触碰网络；控制台状态页可安全高频调用。"""
-    out = {"ready": False, "semantic_ready": model_is_cached() and DEPS_DIR.is_dir(), "model": MODEL_NAME,
+    deps = runtime_deps_status()
+    model_cached = model_is_cached()
+    out = {"ready": False, "semantic_ready": model_cached and deps["ok"], "model": MODEL_NAME,
            "dim": MODEL_DIM, "local_only": True, "sessions": 0, "docs": 0, "chunks": 0, "user_docs": 0,
            "assistant_docs": 0, "last_indexed_at": "", "database_bytes": 0, "needs_sync": False,
-           "native_files": 0, "native_bytes": 0, "indexed_native_bytes": 0, "engine": "本地 BGE 中文向量 + BM25 混合排序"}
+           "native_files": 0, "native_bytes": 0, "indexed_native_bytes": 0,
+           "deps_ready": deps["ok"], "missing_deps": deps["missing"], "model_cached": model_cached,
+           "index_compatible": False, "keyword_ready": False, "engine": "本地 BGE 中文向量 + BM25 混合排序"}
     native = sorted(sessions_dir().glob("*/*/session.v4.jsonl.zstd")) if sessions_dir().is_dir() else []
     out["native_files"] = len(native)
     try:
@@ -160,7 +220,7 @@ def status_snapshot() -> dict:
     if not DB_PATH.is_file():
         return out
     try:
-        con = sqlite3.connect("file:" + DB_PATH.as_posix() + "?mode=ro", uri=True, timeout=5.0)
+        con = sqlite3.connect(readonly_uri(DB_PATH), uri=True, timeout=5.0)
         con.row_factory = sqlite3.Row
         out["sessions"] = con.execute("SELECT COUNT(*) n FROM sessions").fetchone()["n"]
         out["docs"] = con.execute("SELECT COUNT(*) n FROM docs").fetchone()["n"]
@@ -173,7 +233,12 @@ def status_snapshot() -> dict:
         indexed = con.execute("SELECT COALESCE(SUM(file_size),0) n FROM sessions").fetchone()["n"]
         out["indexed_native_bytes"] = indexed
         out["needs_sync"] = bool(native) and indexed != out["native_bytes"]
-        out["ready"] = out["chunks"] > 0 and out["chunks"] >= out["docs"]
+        compatible = con.execute("SELECT COUNT(*) n FROM chunks WHERE model=? AND dim=?", (MODEL_NAME, MODEL_DIM)).fetchone()["n"]
+        out["index_compatible"] = out["chunks"] == 0 or compatible == out["chunks"]
+        out["keyword_ready"] = out["chunks"] > 0 and out["chunks"] >= out["docs"] and deps["ok"]
+        # 默认 hybrid 检索需要索引覆盖、依赖与本地模型实际就绪且向量来自当前模型/维度；
+        # 旧 chunks 或缺失模型时不再把 ready 报成 True。
+        out["ready"] = out["keyword_ready"] and out["semantic_ready"] and out["index_compatible"]
         con.close()
     except sqlite3.Error as exc:
         out["error"] = str(exc)
@@ -182,6 +247,69 @@ def status_snapshot() -> dict:
     except OSError:
         pass
     return out
+
+
+def _normalize_session_ids(session_ids) -> list:
+    if isinstance(session_ids, str):
+        session_ids = [session_ids]
+    if not isinstance(session_ids, (list, tuple)):
+        raise ValueError("session_ids 必须是字符串列表")
+    ids = []
+    for raw in session_ids:
+        if not isinstance(raw, str) or not raw or raw != raw.strip():
+            raise ValueError("session id 必须是非空且无首尾空白的字符串")
+        if raw not in ids:
+            ids.append(raw)
+    return ids
+
+
+def forget_sessions(session_ids) -> dict:
+    """按会话 ID 精确删除本地索引中的 chunks/docs/sessions 行，checkpoint 后 VACUUM 并校验。
+
+    只清理派生 SQLite 索引；要求账本 requirements.jsonl 与运行中插件的内存状态由
+    Node 侧导出 API forgetSessions() 同步清理。任一步失败均抛出异常，不静默吞掉。
+    """
+    ids = _normalize_session_ids(session_ids)
+    result = {"ok": True, "sessions": ids, "database_exists": DB_PATH.is_file(), "sessions_removed": 0,
+              "docs_removed": 0, "chunks_removed": 0, "vacuumed": False, "integrity": None, "checkpoint_busy": 0}
+    if not ids or not result["database_exists"]:
+        return result
+    con = sqlite3.connect(str(DB_PATH), timeout=30.0, isolation_level=None)
+    try:
+        con.execute("PRAGMA busy_timeout=30000")
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            for sid in ids:
+                chunk_count = con.execute("SELECT COUNT(*) FROM chunks WHERE doc_id IN (SELECT id FROM docs WHERE session_id=?)", (sid,)).fetchone()[0]
+                doc_count = con.execute("SELECT COUNT(*) FROM docs WHERE session_id=?", (sid,)).fetchone()[0]
+                session_count = con.execute("SELECT COUNT(*) FROM sessions WHERE id=?", (sid,)).fetchone()[0]
+                con.execute("DELETE FROM chunks WHERE doc_id IN (SELECT id FROM docs WHERE session_id=?)", (sid,))
+                con.execute("DELETE FROM docs WHERE session_id=?", (sid,))
+                con.execute("DELETE FROM sessions WHERE id=?", (sid,))
+                result["chunks_removed"] += chunk_count
+                result["docs_removed"] += doc_count
+                result["sessions_removed"] += session_count
+            con.execute("COMMIT")
+        except Exception:
+            try:
+                con.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        con.execute("VACUUM")
+        checkpoint = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        busy = int(checkpoint[0]) if checkpoint else 0
+        if busy:
+            raise RuntimeError("SQLite WAL checkpoint 仍被占用（busy=%d）；已删除的行已提交，但旧页可能仍在 WAL，请在空闲时重试" % busy)
+        integrity_row = con.execute("PRAGMA integrity_check").fetchone()
+        integrity = str(integrity_row[0]) if integrity_row else ""
+        if integrity != "ok":
+            raise RuntimeError("SQLite integrity_check 失败：%s" % integrity)
+        result.update({"vacuumed": True, "integrity": integrity, "checkpoint_busy": busy})
+        return result
+    finally:
+        con.close()
 
 
 def chunk_text(text: str, limit: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLAP) -> list:
@@ -252,7 +380,7 @@ def bm25_scores(query_tokens, docs_tokens):
 
 def load_model():
     if not model_is_cached():
-        raise RuntimeError("本地向量模型尚未下载；联网执行一次 context_vault.py warmup")
+        raise RuntimeError("本地向量模型尚未下载：未在 %s 找到超过 1MB 的 ONNX 模型；联网执行一次 context_vault.py warmup，或设置 WB_VAULT_MODELS 指向已有模型目录" % MODEL_CACHE)
     from fastembed import TextEmbedding
     return TextEmbedding(MODEL_NAME, cache_dir=str(MODEL_CACHE), providers=["CPUExecutionProvider"], local_files_only=True)
 
@@ -393,7 +521,7 @@ def index_vault(log=print) -> dict:
     return stats
 
 
-def search_vault(query: str, limit: int = 5, mode: str = "hybrid", role: str = "all", session_id: str = "") -> dict:
+def search_vault(query: str, limit: int = 5, mode: str = "hybrid", role: str = "all", session_id: str = "", exclude_session_id: str = "") -> dict:
     ensure_runtime()
     import numpy as np
     query = str(query or "").strip()
@@ -409,25 +537,33 @@ def search_vault(query: str, limit: int = 5, mode: str = "hybrid", role: str = "
     if not DB_PATH.is_file():
         raise RuntimeError("保险库还没有索引；先同步：wb.py context index")
     started = time.perf_counter()
-    con = sqlite3.connect("file:" + DB_PATH.as_posix() + "?mode=ro", uri=True, timeout=15.0)
+    con = sqlite3.connect(readonly_uri(DB_PATH), uri=True, timeout=15.0)
     con.row_factory = sqlite3.Row
     clauses, args = [], []
     if role != "all":
         clauses.append("d.role=?"); args.append(role)
     if session_id:
         clauses.append("d.session_id=?"); args.append(str(session_id))
+    if exclude_session_id:
+        # Exclude before ranking/limit so a large current conversation cannot crowd out history.
+        clauses.append("d.session_id<>?"); args.append(str(exclude_session_id))
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-    rows = con.execute("SELECT c.id chunk_id,c.doc_id,c.ordinal,c.text chunk_text,c.embedding,c.model,d.role,d.seq,d.time,d.session_id,d.text doc_text,s.title,s.cwd,s.created_at FROM chunks c JOIN docs d ON d.id=c.doc_id JOIN sessions s ON s.id=d.session_id" + where + " ORDER BY d.time DESC,c.id", tuple(args)).fetchall()
+    rows = con.execute("SELECT c.id chunk_id,c.doc_id,c.ordinal,c.text chunk_text,c.embedding,c.model,c.dim,d.role,d.seq,d.time,d.session_id,d.text doc_text,s.title,s.cwd,s.created_at FROM chunks c JOIN docs d ON d.id=c.doc_id JOIN sessions s ON s.id=d.session_id" + where + " ORDER BY d.time DESC,c.id", tuple(args)).fetchall()
     con.close()
     if not rows:
-        return {"query": query, "mode": mode, "role": role, "session_id": session_id or None, "count": 0, "results": [], "elapsed_ms": round((time.perf_counter() - started) * 1000, 1), "local_only": True}
+        return {"query": query, "mode": mode, "role": role, "session_id": session_id or None, "exclude_session_id": exclude_session_id or None, "count": 0, "results": [], "elapsed_ms": round((time.perf_counter() - started) * 1000, 1), "local_only": True}
     docs_tokens = [Counter(lexical_tokens(r["chunk_text"])) for r in rows]
     lex_raw = bm25_scores(lexical_tokens(query), docs_tokens)
     max_lex = max(lex_raw) if lex_raw else 0.0
     sem_sims = None
     if mode in {"hybrid", "semantic"}:
+        incompatible = next((r for r in rows if r["model"] != MODEL_NAME or r["dim"] != MODEL_DIM or len(r["embedding"]) != MODEL_DIM * 4), None)
+        if incompatible is not None:
+            raise RuntimeError("索引向量与当前模型不一致（chunk model=%s dim=%s，需要 %s/%s）；请清理旧索引后重建" % (incompatible["model"], incompatible["dim"], MODEL_NAME, MODEL_DIM))
         model = load_model()
         qvec = np.asarray(list(model.query_embed([query]))[0], dtype="<f4")
+        if qvec.shape != (MODEL_DIM,):
+            raise RuntimeError("本地模型返回向量维度异常：期望 %s，实际 %s" % (MODEL_DIM, qvec.shape))
         sem_sims = [float(np.dot(qvec, np.frombuffer(r["embedding"], dtype="<f4"))) for r in rows]
     scored = []
     for i, r in enumerate(rows):
@@ -460,7 +596,7 @@ def search_vault(query: str, limit: int = 5, mode: str = "hybrid", role: str = "
             break
     for item in results:
         item["score"] = round(item["score"] / max(1e-12, results[0]["score"]), 4) if results and results[0]["score"] > 0 else 0.0
-    return {"query": query, "mode": mode, "role": role, "session_id": session_id or None, "count": len(results), "results": results, "candidates": len(rows), "elapsed_ms": round((time.perf_counter() - started) * 1000, 1), "local_only": True, "model": MODEL_NAME, "dim": MODEL_DIM}
+    return {"query": query, "mode": mode, "role": role, "session_id": session_id or None, "exclude_session_id": exclude_session_id or None, "count": len(results), "results": results, "candidates": len(rows), "elapsed_ms": round((time.perf_counter() - started) * 1000, 1), "local_only": True, "model": MODEL_NAME, "dim": MODEL_DIM}
 
 
 def print_search(result: dict):
@@ -503,7 +639,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="context_vault", description="上下文保险库：只读 DSH 原生日志的本地模型检索（零云端 token）")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("index", aliases=["sync"], help="增量同步原生日志并嵌入新原话/最终答复"); p.add_argument("--json", action="store_true")
-    p = sub.add_parser("search", help="检索已保存的原话与答复，返回原文证据"); p.add_argument("query", nargs="+"); p.add_argument("--limit", type=int, default=5); p.add_argument("--mode", choices=["hybrid", "semantic", "keyword"], default="hybrid"); p.add_argument("--role", choices=["all", "user", "assistant"], default="all"); p.add_argument("--session", default="", help="只搜指定 DSH 会话 ID（原生工具强制隔离）"); p.add_argument("--json", action="store_true")
+    p = sub.add_parser("search", help="检索已保存的原话与答复，返回原文证据"); p.add_argument("query", nargs="+"); p.add_argument("--limit", type=int, default=5); p.add_argument("--mode", choices=["hybrid", "semantic", "keyword"], default="hybrid"); p.add_argument("--role", choices=["all", "user", "assistant"], default="all"); p.add_argument("--session", default="", help="只搜指定 DSH 会话 ID（原生工具强制隔离）"); p.add_argument("--exclude-session", default="", help="排除指定 DSH 会话 ID（history 模式在排序/截断前排除当前会话）"); p.add_argument("--json", action="store_true")
+    p = sub.add_parser("forget", aliases=["forget-sessions"], help="按 DSH 会话 ID 精确删除本地索引中的 chunks/docs/sessions 行并 checkpoint + VACUUM + integrity_check；不清理要求账本 JSONL（请用 Node API forgetSessions）"); p.add_argument("--session", action="append", default=[], dest="sessions", help="要清理的 DSH 会话 ID，可重复指定"); p.add_argument("--json", action="store_true")
     p = sub.add_parser("status", help="查看索引覆盖、模型是否就绪（不调用模型）"); p.add_argument("--json", action="store_true")
     sub.add_parser("warmup", help="首次下载/校验本地向量模型（本机已预热，一般无需运行）")
     args = parser.parse_args(argv)
@@ -520,11 +657,18 @@ def main(argv=None):
                     print("提示：" + warning)
             return 0
         if args.cmd == "search":
-            result = search_vault(" ".join(args.query), limit=args.limit, mode=args.mode, role=args.role, session_id=args.session)
+            result = search_vault(" ".join(args.query), limit=args.limit, mode=args.mode, role=args.role, session_id=args.session, exclude_session_id=args.exclude_session)
             if args.json:
                 print(json.dumps(result, ensure_ascii=False))
             else:
                 print_search(result)
+            return 0
+        if args.cmd in {"forget", "forget-sessions"}:
+            result = forget_sessions(args.sessions)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False))
+            else:
+                print("索引清理完成：会话 %d 个、docs %d 条、chunks %d 条；VACUUM=%s，integrity=%s" % (result["sessions_removed"], result["docs_removed"], result["chunks_removed"], "完成" if result["vacuumed"] else "未执行", result["integrity"] or "—"))
             return 0
         if args.cmd == "status":
             result = status_snapshot()
@@ -533,6 +677,10 @@ def main(argv=None):
             else:
                 print("上下文保险库：" + ("可用" if result["ready"] else "尚未就绪") + " · 模型" + ("已缓存" if result["semantic_ready"] else "缺失"))
                 print("已索引：%d 个会话 · 你的原话 %d 条 · 助手最终答复 %d 条 · %d 个片段" % (result["sessions"], result["user_docs"], result["assistant_docs"], result["chunks"]))
+                if result.get("missing_deps"):
+                    print("缺少依赖：" + ", ".join(result["missing_deps"]) + "（检查 WB_VAULT_DEPS）")
+                if not result.get("index_compatible", True):
+                    print("索引向量模型/维度与当前引擎不一致，需要清理旧索引后重建")
                 print("上次同步：%s%s" % (result["last_indexed_at"] or "—", " · 有新增日志，建议同步" if result["needs_sync"] else ""))
             return 0 if result["ready"] else 1
         if args.cmd == "warmup":

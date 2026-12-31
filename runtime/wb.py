@@ -46,11 +46,6 @@ DEFAULT_CONFIG = {
             {"id": "doubao-desktop", "label": "豆包工作桌面（已登录本地电脑代理，会真实写文件/执行）", "type": "doubao-desktop", "enabled": True,
              "script": "tools/doubao_desktop.mjs", "node": "D:/Download/DSH/data/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node.exe", "model": "doubao-desktop-work",
              "cooldown_seconds": 0, "timeout_seconds": 300, "max_tokens": 4096, "daily_call_limit": 30, "max_prompt_chars": 12000},
-            {"id": "local-qwen", "label": "本地 Qwen2.5-0.5B 草稿工人", "type": "local-llama", "enabled": True,
-             "script": "tools/local_llm.py", "python": "D:/Download/DSH/data/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe",
-             "model": "Qwen2.5-0.5B-Instruct (Q4_K_M)", "model_path": ".tools/models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
-             "n_ctx": 2048, "threads": 4, "cooldown_seconds": 0, "timeout_seconds": 180, "max_tokens": 450,
-             "daily_call_limit": 200, "max_prompt_chars": 2400},
             {"id": "pollinations-anon", "label": "Pollinations 匿名免费（实验）", "type": "pollinations-text", "enabled": False,
              "disabled_reason": "2026-12-23 实测匿名上游返回 BAD_REQUEST: Invalid model or alias，停用避免误调用",
              "base_url": "https://text.pollinations.ai", "model": "openai-fast", "requires_key": False,
@@ -234,8 +229,11 @@ class Workbench:
     def extract_handoff(memory_text):
         if HANDOFF_START not in memory_text or HANDOFF_END not in memory_text:
             raise WBError("memory.md 缺少 HANDOFF 标记，无法定位当前交接。")
-        start = memory_text.index(HANDOFF_START) + len(HANDOFF_START)
-        end = memory_text.index(HANDOFF_END, start)
+        start_marker = memory_text.index(HANDOFF_START) + len(HANDOFF_START)
+        end = memory_text.find(HANDOFF_END, start_marker)
+        if end < 0 or end <= start_marker:
+            raise WBError("memory.md 的 HANDOFF 标记顺序无效（结束标记须在开始标记之后且内容非空）。")
+        start = start_marker
         return memory_text[start:end].strip()
 
     def set_handoff(self, scene_id, text):
@@ -421,9 +419,11 @@ class Workbench:
         evidence = clean_one_line(evidence, 500)
         if not title or not lesson:
             raise WBError("经验需要标题和可执行规则。")
-        active, order, _retired, _errors = self._read_ledger()
+        active, order, retired, _errors = self._read_ledger()
         norm_title = re.sub(r"\W+", "", title.lower())
         for existing in active.values():
+            if existing["id"] in retired:
+                continue
             if existing["scope"] == scope and re.sub(r"\W+", "", existing["title"].lower()) == norm_title:
                 return existing, False
         max_no = 0
@@ -700,9 +700,9 @@ class Workbench:
         combined = ((str(system).strip() + chr(10) + chr(10)) if system else "") + prompt
         env = dict(os.environ); env["PYTHONIOENCODING"] = "utf-8"
         try:
-            proc = subprocess.run([str(node), str(script), "--timeout-ms", str(int(timeout * 1000))], input=combined, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=timeout + 10)
+            proc = subprocess.run([str(node), str(script), "--timeout-ms", str(int(timeout * 1000))], input=combined, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=timeout + 45)
         except subprocess.TimeoutExpired:
-            raise WBError("DeepSeek 网页答复超时")
+            raise WBError("DeepSeek 网页启动或答复超时（含专用 Edge 冷启动宽限 45 秒）")
         except OSError as exc:
             raise WBError("无法启动 DeepSeek 网页工作线程：%s" % exc)
         lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
@@ -728,8 +728,20 @@ class Workbench:
             raise WBError("豆包桌面工作桥缺少脚本或 Node")
         combined = ((str(system).strip() + chr(10) + chr(10)) if system else "") + prompt
         env = dict(os.environ); env["PYTHONIOENCODING"] = "utf-8"
+        # The bridge auto-starts the Doubao desktop app on a real request. A cold launch / CDP
+        # hydration is infrastructure time separate from the desktop task's own timeout.
+        if provider.get("exePath"):
+            env["DOUBAO_EXE"] = str(provider["exePath"])
+        if provider.get("autoStart") is False:
+            env["DOUBAO_AUTO_START"] = "0"
+        if provider.get("restartExisting") is True:
+            env["DOUBAO_RESTART_EXISTING"] = "1"
+        elif provider.get("restartExisting") is False:
+            env.pop("DOUBAO_RESTART_EXISTING", None)
+        if provider.get("startTimeoutMs"):
+            env["DOUBAO_START_TIMEOUT_MS"] = str(int(provider["startTimeoutMs"]))
         try:
-            proc = subprocess.run([str(node), str(script), "--timeout-ms", str(int(timeout * 1000))], input=combined, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=timeout + 15)
+            proc = subprocess.run([str(node), str(script), "--timeout-ms", str(int(timeout * 1000))], input=combined, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=timeout + 80)
         except subprocess.TimeoutExpired:
             raise WBError("等待豆包桌面工作桥超时；桌面任务可能仍在运行，不要并发改同一文件")
         except OSError as exc:
@@ -747,6 +759,7 @@ class Workbench:
             extra = ""
             if data.get("needsHuman"): extra += "（等待用户授权，任务可能仍在运行）"
             if data.get("stillRunning"): extra += "（仍在运行，勿并发修改）"
+            # Preserve the bridge's needsLogin message verbatim so CLI/API callers can tell the user to log in.
             raise WBError(str(data.get("error") or "豆包桌面调用失败") + extra)
         text = str(data.get("text", "")).strip()
         if not text:
@@ -1551,7 +1564,7 @@ def cmd_tools(wb, args):
     print("- 确定性变换：Python 文件/正则/JSON/测试、git、curl；别让模型逐条搬运或心算。")
     print("- 数据与办公文档：Python 3.12 已带 pandas / openpyxl / python-docx / python-pptx / Pillow / pypdf / lxml。")
     print("- 长音视频转写：本地 SenseVoice，wb.py asr <文件> --out <txt>（整段推理不占对话 token，只把需要部分读回）。")
-    print("- 免费豆包执行：wb.py worker ask --provider doubao-free --out workbench/outbox/doubao/<草稿>（代码/分析/报告可派；免费额度有限，主代理验收）。本机离线 Qwen2.5-0.5B 仅适合极短低风险草稿。")
+    print("- 免费豆包执行：wb.py worker ask --provider doubao-free --out workbench/outbox/doubao/<草稿>（代码/分析/报告可派；免费额度有限，主代理验收）。")
     print("- 查找：wb.py exp search 精准经验；wb.py find 场景索引；DSH 自带 grep/glob 查代码。")
     print("原则：原始大料留在文件里加工；只把必要的有界结果读进主上下文。")
     return 0

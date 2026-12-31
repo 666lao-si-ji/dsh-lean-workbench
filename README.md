@@ -1,7 +1,11 @@
-# dsh-lean-workbench v0.7.2
+# dsh-lean-workbench v0.7.4
 
 DSH 原生侧栏「省钱工作台」：按任务难度先找免费通道，并保留主模型验收与付费兜底。发布包是框架；账号登录态、个人记忆、运行日志不入库。
 
+> **v0.7.4 · 模型按需自启 + 登录提示 + 安全加固**：T1 在专用 Edge profile 缺失时自动创建并打开登录页；T2D 在豆包未运行时用厂商启动器带 `--remote-debugging-port` 自动启动，复用已有调试实例。未登录时明确返回 `needsLogin` 并请用户本人扫码/验证码登录，不代填、不绕过、不刷重试。为避免打断用户正在使用的豆包，**默认不杀已运行但未开调试端口的客户端**；仅显式配置 `restartExisting:true`（或 `DOUBAO_RESTART_EXISTING=1`）才自动重启，普通新机器可安全带端口冷启动。修复新版豆包工作界面 `停止加载`/`message_loading`/流式正文判定与 Work 入口 hydrate；修复桌面自动派单可被否定句、相似路径前缀、空工作区、UNC/脚本变量、空格混淆、file URI 绕过的安全问题。安装版控制台保险库路径绑定真实工作区；`wb.py` 修复退役经验无法重加、反向 HANDOFF 标记。
+>
+> **v0.7.3 · 工作区绑定 + 退役 Qwen2.5-0.5B**：插件启动控制台时显式传入 `WB_HOME` / `WB_WORKSPACE_ROOT`，避免从安装包运行的控制台把包目录误当工作区、误报模型缺失。实测本地 Qwen 仅基础算术通过，JSON 约束、待办断句、摘要压缩和代码草稿均出现实质错误，且未接入 v0.7 自动路由；按用户授权移除本地权重与 CPU 运行时（约 593MB），不再默认配置，保留可选的通用本地模型适配代码。
+>
 > **v0.7.2 · 侧栏恢复与更新修复**：本地控制台改由插件托管并在卸载/重载时终止，工作目录移出插件安装包（`<home>/run`），不再因 Windows 目录占用让 pnpm 重装报 EPERM、丢失入口文件。控制台仍只监听 `127.0.0.1`，健康检查路径不变。
 >
 > **v0.7.1 · DSH 0.4 适配 + T1 登录态修复**：DeepSeek 登录后的聊天页会对 headless Edge 返回 CloudFront 403；T1 改用同一专用配置的真实非 headless Edge 窗口（已有专用窗口则复用；不要使用 headless Edge 访问已登录聊天页），已验证登录后可在 7.1 秒返回文字。
@@ -25,7 +29,17 @@ DSH 原生侧栏「省钱工作台」：按任务难度先找免费通道，并�
 
 本机Windows豆包客户端界面有豆包工作/工作模式/本地电脑/项目/按需确认/技能/插件，资源含agent_infra.dll、terminal_conpty、sbox等。官方帮助与火山引擎Agent Toolkit资料说明它可授权操作本地电脑/文件/软件；它是云端编排+本地工具执行，不是纯聊天。实际可用电脑额度以账户为准，未假定无限免费。
 
-workbench/tools/doubao_desktop.mjs 连接本机豆包桌面已开放的远程调试端口（默认9222，可用DOUBAO_DESKTOP_PORT配置），在“工作模式/本地电脑”新建任务、填入原文、核对输入、点发送并等待最终正文。它不读取Cookie或聊天数据库，不绕过登录，不点击授权确认。安全细节：输入框已有草稿或其他任务运行时拒绝派单；锁文件防并发；按处理中计时器/最终正文判断完成，不把中间进度句当结果；超时不取消用户任务；返回needsHuman/stillRunning以便安全降级。桌面页面或调试端口变化会明确失败并交回主模型，不伪造成功。桌面豆包会自动生成账号任务历史，不应自动外发敏感信息。
+workbench/tools/doubao_desktop.mjs 默认连接本机豆包桌面的远程调试端口（9222，可用 `DOUBAO_DESKTOP_PORT` 配置）；只在真正派单时按需启动。可执行文件优先级：`--exe` / `DOUBAO_EXE` / provider `exePath` → 常见安装目录；显式配置保留厂商 `Doubao.exe` 启动器，不直接用 `app/Doubao.exe --remote-debugging-port`（本机实测后者提前退出 exit 14）。未找到可执行文件明确报错；端口无响应且没有豆包进程时，spawn 可见窗口并传 `--remote-debugging-port`。若普通豆包已在运行但没开端口：默认返回 `restartRequired` 而不杀进程；只有显式启用的安装才 `taskkill /IM Doubao.exe /F` 后重启（会关闭所有同名豆包窗口，未保存草稿风险由用户显式 opt-in）。端口被其他页面服务占用返回 `portConflict`，不误用。
+
+启动后先等待真实工作界面 hydrate，再检测登录墙（登录按钮/文案或登录弹层，即使背后残留可编辑节点）。`needsLogin:true` 经 worker/router/frontdoor 注入明确通知“请用户本人登录豆包桌面窗口”，不记作免费成功。已登录则在“新工作任务”创建任务、填入原文、核对输入、发送并等最终正文。新版界面用 `message_loading`/`停止加载` 等忙碌标记，停止标记可能先于流式 token 消失，因此还要求最后正文 2.2 秒不再变化；不会把用户提示词或中间进度句当最终结果。它不读取Cookie或聊天数据库，不绕过登录，不点击授权确认。安全细节：输入框已有草稿、其他任务运行、待授权或界面异常时拒绝派单/保留 stillRunning；锁文件防并发；超时不取消用户任务；返回needsHuman/stillRunning以便安全降级。桌面豆包会自动生成账号任务历史，不应自动外发敏感信息。
+
+DeepSeek T1 同样按需启动：9333 无响应时启动专用可见 Edge（隔离 profile，首次由浏览器自动建立并打开登录页；已有则复用）。登录路由、密码框、无可用输入框的登录入口返回 `needsLogin`；正常已登录聊天页的可编辑输入框优先，不把正文里普通“登录”字样误判为登录墙。
+
+## v0.7.4 实测（2026-12-31）
+
+- 模型通道：`wb.py worker ask --provider deepseek-web` 冷启动专用 Edge 后返回“省钱工作台网页通道自检通过。”；`--provider doubao-free` 由已加载的第三方本机网关直接返回“豆包文本通道自检通过。”（T2 原本已自动，无需另启客户端）。
+- T2D：本机显式 opt-in 重启豆包后，新版 Work UI hydrate 到可编辑空输入框和“新工作任务”入口；实际新建任务发送无工具自检，桥回传 `ok:true, text:"豆包桌面桥接自检通过。"`（13.8秒，runningObserved=true）。更早两次自检分别暴露旧选择器不能识别新版忙碌标记、误报“等待完成而超时”；已修复并重测。未登出真实账号，故真实登录墙仅由纯函数/模拟 DOM 状态覆盖，未在已登录账号上强行登出验证。
+- 回归：Node 测试 43/43（含冷启动参数/环境、复用不启动、默认不强杀+显式 opt-in、缺 exe/端口冲突/超时、登录提示路由与注入、desktop delegation 绕过回归、保险库路径）；`wb.py health` 8/8；Python 隔离回归验证退役经验重加与畸形 HANDOFF 报 WBError。真实验证只做自建功能烟测，不把单次结果当节省百分比。
 
 ## 真实验收（2026-12-23）
 
@@ -36,5 +50,5 @@ workbench/tools/doubao_desktop.mjs 连接本机豆包桌面已开放的远程调
 
 ## 隐私与部署
 
-- DeepSeek网页登录态只在工作区.tools/deepseek-web-profile；桌面豆包使用用户本机已登录客户端。两者敏感状态均不随包发布，不打印，不提交；新机器需重新登录。
+- DeepSeek网页登录态只在工作区.tools/deepseek-web-profile（可用 `DS_WEB_PROFILE_DIR` 覆盖）；桌面豆包使用用户本机已登录客户端。两者敏感状态均不随包发布，不打印，不提交；新机器首次自动打开登录窗口后由用户本人登录，密码/验证码/Cookie 绝不交给模型或写入仓库。
 - 原始结果/调度证据存workbench/data/runtime/frontdoor；公开源码插件只包含client.js、index.js、frontdoor.js、delegation_gate.js、tier_router.mjs、desktop_delegation.mjs、测试与文档。工作台runtime另含桥、CLI与工具框架，不含账号数据。

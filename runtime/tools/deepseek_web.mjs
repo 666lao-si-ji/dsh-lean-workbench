@@ -29,14 +29,21 @@ export function deepseekBrowserArgs({ profile = PROFILE, port = DEEPSEEK_WEB_POR
 export async function ensureDeepSeekBrowser({ timeoutMs = 20000 } = {}) {
   let up = false; try { await cdpJSON('/json/version'); up = true } catch {}
   if (up) return { launched: false }
-  if (!existsSync(PROFILE)) throw Error('缺少专用 DeepSeek 网页浏览器配置；需先登录或建立本地私有配置')
   if (!existsSync(EDGE)) throw Error('找不到 Microsoft Edge：' + EDGE)
-  // A real visible window avoids the CDN's headless-only 403; reuse it on later calls.
+  // A real visible window avoids the CDN's headless-only 403; reuse it on later
+  // calls. Edge creates a fresh isolated profile on first use, so a new machine
+  // can start automatically and ask the user to log in inside the opened window.
   const args = deepseekBrowserArgs()
+  let spawnError = null
   const child = spawn(EDGE, args, { detached: true, stdio: 'ignore', windowsHide: false }); child.unref()
+  child.on('error', (error) => { spawnError = error })
   const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) { await sleep(400); try { const targets = await cdpJSON('/json'); if (targets.some((x) => x.type === 'page' && String(x.url).startsWith(DEEPSEEK_WEB_URL))) return { launched: true, pid: child.pid } } catch {} }
-  throw Error('DeepSeek 网页工作线程未在限定时间就绪')
+  while (Date.now() < deadline) {
+    if (spawnError) throw Error('无法启动 Microsoft Edge：' + String(spawnError.message || spawnError))
+    await sleep(400)
+    try { const targets = await cdpJSON('/json'); if (targets.some((x) => x.type === 'page' && String(x.url).startsWith(DEEPSEEK_WEB_URL))) return { launched: true, pid: child.pid } } catch {}
+  }
+  throw Error('DeepSeek 专用 Edge 已尝试启动但未在限定时间就绪')
 }
 class CDP {
   constructor(ws) { this.ws = ws; this.seq = 0; this.pending = new Map(); this.closed = false; ws.onmessage = (ev) => { const msg = JSON.parse(ev.data); if (msg.id && this.pending.has(msg.id)) { this.pending.get(msg.id)(msg); this.pending.delete(msg.id) } }; ws.onclose = () => { this.closed = true; for (const fn of this.pending.values()) fn({ error: { message: 'CDP socket closed' } }); this.pending.clear() } }
@@ -45,14 +52,28 @@ class CDP {
   close() { try { this.ws.close() } catch {} }
 }
 export async function connectDeepSeekPage() {
-  await ensureDeepSeekBrowser()
+  const launch = await ensureDeepSeekBrowser()
   const targets = await cdpJSON('/json'); let page = targets.find((x) => x.type === 'page' && String(x.url).startsWith(DEEPSEEK_WEB_URL))
   if (!page) { const r = await fetch('http://127.0.0.1:' + DEEPSEEK_WEB_PORT + '/json/new?' + encodeURIComponent(DEEPSEEK_WEB_URL), { method: 'PUT', signal: AbortSignal.timeout(5000) }); if (!r.ok) throw Error('无法打开 DeepSeek 网页标签'); page = await r.json() }
   if (!page.webSocketDebuggerUrl) throw Error('CDP 没返回页面连接')
-  const ws = new WebSocket(page.webSocketDebuggerUrl); await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(Error('CDP WebSocket 连接失败')) }); const cdp = new CDP(ws); await cdp.send('Runtime.enable'); await cdp.send('Page.enable'); return cdp
+  const ws = new WebSocket(page.webSocketDebuggerUrl); await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(Error('CDP WebSocket 连接失败')) }); const cdp = new CDP(ws); await cdp.send('Runtime.enable'); await cdp.send('Page.enable'); cdp.autoStarted = !!launch.launched; return cdp
 }
 async function waitFor(fn, timeoutMs, intervalMs = 250) { const deadline = Date.now() + timeoutMs; let lastError; while (Date.now() < deadline) { try { const v = await fn(); if (v) return v } catch (err) { lastError = err } await sleep(intervalMs) } throw Error('等待超时' + (lastError ? ': ' + String(lastError.message || lastError).slice(0, 120) : '')) }
 const TEXTAREA_JS = "(() => { const t = document.querySelector('textarea'); return t ? {ok:true,value:t.value,disabled:!!t.disabled,rect:t.getBoundingClientRect().toJSON()} : {ok:false} })()"
+export const DEEPSEEK_PAGE_STATE_JS = "JSON.stringify((()=>{const vis=(e)=>{try{const r=e.getBoundingClientRect();return r.width>0&&r.height>0}catch{return false}};const t=document.querySelector('textarea');const txt=(document.body?.innerText||'').slice(0,12000);const labels=[...document.querySelectorAll('button,[role=button],a')].filter(vis).map(e=>(e.getAttribute('aria-label')||e.innerText||'').trim()).filter(Boolean).slice(0,100);return {ready:document.readyState,href:location.href,title:document.title||'',ta:t?{ok:true,value:t.value,disabled:!!t.disabled}:{ok:false},passwordField:!!document.querySelector('input[type=password]'),loginControls:labels.filter(x=>/登录|注册|sign\\s*in|log\\s*in/i.test(x)).slice(0,12),loginWords:(txt.match(/手机号登录|邮箱登录|验证码登录|密码登录|扫码登录|登录\\s*\\/\\s*注册|登录后.{0,20}/g)||[]).slice(0,6)};})())"
+/** Pure login-wall classifier. Textarea usable means the chat is usable even if the page also mentions “登录” elsewhere. */
+export function classifyDeepSeekLoginState(state = {}) {
+  if (!state || state.ready !== 'complete') return { needsLogin: false, usable: false }
+  const usable = !!(state.ta?.ok && !state.ta?.disabled)
+  const href = String(state.href || '')
+  const loginRoute = /\/(?:sign_in|signin|login)(?:[/?#]|$)/i.test(href)
+  const words = Array.isArray(state.loginWords) ? state.loginWords : []
+  const controls = Array.isArray(state.loginControls) ? state.loginControls : []
+  const strongCta = controls.some((x) => /^(?:登录|注册|立即登录|登录\s*\/\s*注册|sign\s*in|log\s*in)$/i.test(String(x).replace(/\s+/g, ' ').trim()))
+  if (state.passwordField || loginRoute) return { needsLogin: true, usable: false, reason: '登录页或密码输入框' }
+  if (!usable && (strongCta || words.length)) return { needsLogin: true, usable: false, reason: '页面显示登录入口且没有可用输入框' }
+  return { needsLogin: false, usable }
+}
 // 2026-12 DeepSeek chat UI: final answers carry ds-assistant-message-main-content; reasoning is also rendered in .ds-markdown inside .ds-think-content. Never treat reasoning as the final answer.
 export const ANSWER_STATE_JS = "JSON.stringify((() => { const vis=(e)=>{try{const r=e.getBoundingClientRect();return r.width>0&&r.height>0}catch{return false}}; const main=[...document.querySelectorAll('.ds-assistant-message-main-content')].filter(vis).map(e=>e.innerText||''); const legacy=main.length?[]:[...document.querySelectorAll('.ds-markdown')].filter(e=>vis(e)&&!e.closest('.ds-think-content')).map(e=>e.innerText||''); const answers=main.length?main:legacy; const t=document.querySelector('textarea'); const controls=[...document.querySelectorAll('button,[role=button]')].filter(vis); const stopping=controls.some(e=>/停止生成|停止回答|stop generating/i.test([e.getAttribute('aria-label'),e.getAttribute('title'),e.innerText].filter(Boolean).join(' ').slice(0,160))); return {href:location.href,answers,thinking:!!document.querySelector('.ds-think-content'),taValue:t?t.value:null,stopping}; })())"
 export const SEND_CONTROL_JS = "(() => { const t=document.querySelector('textarea'); if(!t) return {clicked:false,reason:'no-textarea'}; const r=t.getBoundingClientRect(); const named=[...document.querySelectorAll('button,[role=button]')].filter(e=>!e.disabled).find(e=>/发送|send/i.test((e.getAttribute('aria-label')||'')+' '+(e.getAttribute('data-testid')||'')+' '+(e.title||''))); if(named){named.click();return {clicked:true,how:'named'}} const cand=[...document.querySelectorAll('button,[role=button]')].filter(e=>{ if(e.disabled) return false; const b=e.getBoundingClientRect(); return b.width>0&&b.height>0&&b.left>=r.left-1&&b.right<=r.right+1&&b.top>=r.top&&b.top<=r.bottom+100 }).sort((a,b)=>{const A=a.getBoundingClientRect(),B=b.getBoundingClientRect();return B.right-A.right||B.bottom-A.bottom}); const b=cand[0]; if(!b) return {clicked:false,reason:'no-send-control'}; b.click(); return {clicked:true,how:'bottom-right-control',cls:String(b.className).slice(0,100)} })()"
@@ -71,7 +92,16 @@ export async function askDeepSeekWeb(text, { timeoutMs = 150000, fresh = true, d
       await cdp.send('Page.navigate', { url: DEEPSEEK_WEB_URL }); await sleep(300)
       await waitFor(async () => { const s = JSON.parse(await cdp.eval('JSON.stringify({ready:document.readyState,href:location.href,old:!!window[' + JSON.stringify(navToken) + ']})')); return s.ready === 'complete' && s.href.startsWith(DEEPSEEK_WEB_URL) && !s.old }, Math.min(25000, timeoutMs))
     }
-    await waitFor(async () => { const ready = await cdp.eval('document.readyState'); const ta = await cdp.eval(TEXTAREA_JS); return ready === 'complete' && ta?.ok && !ta.disabled }, Math.min(25000, timeoutMs))
+    const ready = await waitFor(async () => {
+      let pageState
+      try { pageState = JSON.parse(await cdp.eval(DEEPSEEK_PAGE_STATE_JS)) } catch { return null }
+      if (!String(pageState.href || '').startsWith(DEEPSEEK_WEB_URL)) return null
+      const login = classifyDeepSeekLoginState(pageState)
+      if (login.needsLogin) return { needsLogin: true, state: pageState }
+      if (login.usable) return { needsLogin: false, state: pageState }
+      return null
+    }, Math.min(30000, timeoutMs), 400)
+    if (ready.needsLogin) return { ok: false, needsLogin: true, autoStarted: !!cdp.autoStarted, error: 'DeepSeek 网页需要登录：专用浏览器窗口已打开，请在窗口内完成登录后重试（不要把密码或验证码发给主模型）。', ms: Date.now() - started, url: ready.state?.href || DEEPSEEK_WEB_URL }
     const focused = await cdp.eval("(() => { const t=document.querySelector('textarea'); t.focus(); return document.activeElement===t })()"); if (!focused) throw Error('DeepSeek 输入框未聚焦')
     await cdp.send('Input.insertText', { text: prompt }); await sleep(450)
     let ta = await cdp.eval(TEXTAREA_JS); if (String(ta.value || '').trim() !== prompt) { await cdp.eval("(() => { const t=document.querySelector('textarea'); const s=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set; s.call(t," + JSON.stringify(prompt) + "); t.dispatchEvent(new Event('input',{bubbles:true})); return t.value })()"); await sleep(450); ta = await cdp.eval(TEXTAREA_JS) }

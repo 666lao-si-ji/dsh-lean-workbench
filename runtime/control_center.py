@@ -28,7 +28,8 @@ import context_vault
 import toolbox
 import wb as core
 
-ROOT = HERE.parent
+# The installed package is code-only; the user's workspace is supplied by the host.
+ROOT = Path(os.environ.get("WB_WORKSPACE_ROOT") or HERE.parent)
 UI_DIR = HERE / "ui"
 VERSION = "2.0"
 DSH_DATA = Path(os.environ.get("DSH_HOME") or (Path.home() / ".dsh" / "data"))

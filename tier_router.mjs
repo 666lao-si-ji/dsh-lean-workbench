@@ -30,7 +30,7 @@ export async function routeFreeWork(text, { doubaoCall, deepseekCall, desktopCal
     let r
     try { r = await desktopCall(buildDesktopBrief(text, { workspaceRoot }), { timeoutMs: desktopTimeoutMs, signal }) } catch (err) { r = { ok: false, error: String(err?.message || err) } }
     if (r?.ok === true && String(r.text || '').trim()) return { ...r, ok: true, text: String(r.text).trim(), tier: 'T2D', provider: 'doubao-desktop', model: r.model || 'doubao-desktop-work', route: 'T2D:doubao-desktop', reason: desktop.reason }
-    return { ok: false, tier: 'T2D', provider: 'doubao-desktop', model: 'doubao-desktop-work', route: 'T2D:FAILED', error: '桌面豆包未交付可用于验收的结果：' + String(r?.error || '返回空内容').slice(0, 320), ms: Number(r?.ms) || 0, busy: !!r?.busy, needsHuman: !!r?.needsHuman, stillRunning: !!r?.stillRunning, partial: String(r?.partial || '').slice(0, 2000), reason: desktop.reason }
+    return { ok: false, tier: 'T2D', provider: 'doubao-desktop', model: 'doubao-desktop-work', route: 'T2D:FAILED', error: '桌面豆包未交付可用于验收的结果：' + String(r?.error || '返回空内容').slice(0, 420), ms: Number(r?.ms) || 0, busy: !!r?.busy, needsHuman: !!r?.needsHuman, stillRunning: !!r?.stillRunning, needsLogin: !!r?.needsLogin, autoStarted: !!r?.autoStarted, partial: String(r?.partial || '').slice(0, 2000), reason: desktop.reason }
   }
   const decision = classifyTaskTier(text)
   if (decision.tier === 'T3') return { ok: true, handledByMain: true, tier: 'T3', provider: 'main', model: 'paid-main', text: '', ms: 0, route: 'T3:main-direct', reason: decision.reason }
@@ -41,11 +41,11 @@ export async function routeFreeWork(text, { doubaoCall, deepseekCall, desktopCal
     const fail1 = String(d1?.error || '返回空内容'); logger?.warn?.('[lean-router] T1 DeepSeek web unavailable, escalating once to Doubao: %s', fail1)
     let d2
     try { if (typeof doubaoCall !== 'function') throw Error('豆包调用器未配置'); d2 = await doubaoCall(text, { timeoutMs, signal }) } catch (err) { d2 = { ok: false, error: String(err?.message || err) } }
-    if (d2?.ok === true && String(d2.text || '').trim()) return { ...d2, ok: true, text: String(d2.text).trim(), tier: 'T2', provider: 'doubao', model: d2.model || 'doubao-auto', route: 'T1_FAILED→T2:doubao', escalatedFrom: 'T1', reason: decision.reason, fallbackReason: fail1 }
-    return { ok: false, tier: 'T2', provider: 'doubao', model: 'doubao-auto', route: 'T1_FAILED→T2_FAILED', error: 'DeepSeek网页版不可用：' + fail1 + '；升级豆包也失败：' + String(d2?.error || '返回空内容'), ms: Number(d1?.ms || 0) + Number(d2?.ms || 0) }
+    if (d2?.ok === true && String(d2.text || '').trim()) return { ...d2, ok: true, text: String(d2.text).trim(), tier: 'T2', provider: 'doubao', model: d2.model || 'doubao-auto', route: 'T1_FAILED→T2:doubao', escalatedFrom: 'T1', reason: decision.reason, fallbackReason: fail1, fallbackNeedsLogin: !!d1?.needsLogin }
+    return { ok: false, tier: 'T2', provider: 'doubao', model: 'doubao-auto', route: 'T1_FAILED→T2_FAILED', error: 'DeepSeek网页版不可用：' + fail1 + '；升级豆包也失败：' + String(d2?.error || '返回空内容'), ms: Number(d1?.ms || 0) + Number(d2?.ms || 0), needsLogin: !!d1?.needsLogin || !!d2?.needsLogin }
   }
   let d
   try { if (typeof doubaoCall !== 'function') throw Error('豆包调用器未配置'); d = await doubaoCall(text, { timeoutMs, signal }) } catch (err) { d = { ok: false, error: String(err?.message || err) } }
   if (d?.ok === true && String(d.text || '').trim()) return { ...d, ok: true, text: String(d.text).trim(), tier: 'T2', provider: 'doubao', model: d.model || 'doubao-auto', route: 'T2:doubao', reason: decision.reason }
-  return { ok: false, tier: 'T2', provider: 'doubao', model: 'doubao-auto', route: 'T2_FAILED', error: String(d?.error || '返回空内容'), ms: Number(d?.ms || 0) }
+  return { ok: false, tier: 'T2', provider: 'doubao', model: 'doubao-auto', route: 'T2_FAILED', error: String(d?.error || '返回空内容'), ms: Number(d?.ms || 0), needsLogin: !!d?.needsLogin }
 }
