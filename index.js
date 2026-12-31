@@ -11,7 +11,7 @@ import { callDoubaoFrontdoor, packFrontdoorResult, shouldAutoRoute } from './fro
 import { routeFreeWork } from './tier_router.mjs'
 
 export const name = 'dsh-lean-workbench'
-export const version = '0.7.1'
+export const version = '0.7.2'
 const PLUGIN_ROOT = dirname(fileURLToPath(import.meta.url))
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 function sessionIdOf(value) {
@@ -25,6 +25,42 @@ function healthy(port) {
     req.on('timeout', () => { req.destroy(); resolve(false) })
     req.on('error', () => resolve(false))
   })
+}
+
+/**
+ * Own the optional local console process. Its cwd deliberately lives outside the
+ * installed package: on Windows a live process whose cwd is inside node_modules
+ * makes pnpm's directory rename fail with EPERM during plugin updates. Disposing
+ * the plugin must also stop the process we started instead of leaking a server.
+ */
+export function createControlCenterService({ runtimeDir, python, port, env, home, spawnImpl = spawn, checkHealthy = healthy, wait = sleep, attempts = 20, intervalMs = 250, logger = console } = {}) {
+  let child = null
+  let disposed = false
+  const runDir = join(home, 'run')
+  async function start() {
+    if (disposed) return
+    if (await checkHealthy(port)) return
+    mkdirSync(runDir, { recursive: true })
+    const spawned = spawnImpl(python, [join(runtimeDir, 'control_center.py'), '--serve', '--port', String(port)], { cwd: runDir, env, detached: false, windowsHide: true, stdio: 'ignore' })
+    child = spawned
+    if (typeof spawned?.on === 'function') spawned.on('error', (error) => { logger?.warn?.('[dsh-lean-workbench] local console failed: %s', String(error?.message || error)) })
+    spawned?.unref?.()
+    for (let i = 0; i < attempts; i++) {
+      await wait(intervalMs)
+      if (disposed || child !== spawned) return
+      if (await checkHealthy(port)) return
+      if (spawned?.exitCode != null) return
+    }
+  }
+  function stop() {
+    disposed = true
+    const current = child
+    child = null
+    if (current && current.exitCode == null) {
+      try { current.kill() } catch {}
+    }
+  }
+  return { start, stop, get pid() { return child?.pid ?? null } }
 }
 function pickPython(config, home, dshData) {
   const explicit = config.pythonPath || process.env.WB_RUNTIME_PYTHON || process.env.WB_VAULT_PYTHON
@@ -282,19 +318,18 @@ export function apply(ctx, rawConfig = {}) {
   const home = config.home || process.env.LEAN_WORKBENCH_HOME || join(homedir(), '.dsh-lean-workbench')
   const dshData = config.dshHome || process.env.DSH_HOME || process.env.WB_DSH_DATA_DIR || join(homedir(), '.dsh', 'data')
   let disposed = false
+  let controlCenter = null
   async function boot() {
-    if (await healthy(port)) return
+    if (disposed || await healthy(port)) return
     const candidates = [config.runtimeDir, process.env.WB_RUNTIME_DIR, join(home, 'app', 'runtime'), join(PLUGIN_ROOT, 'runtime')].filter(Boolean)
     const runtimeDir = candidates.find((dir) => existsSync(join(dir, 'control_center.py')))
     if (!runtimeDir) return
     const python = pickPython(config, home, dshData)
     const env = { ...process.env, DSH_HOME: dshData, WB_VAULT_PYTHON: python, PYTHONIOENCODING: 'utf-8' }
-    const child = spawn(python, [join(runtimeDir, 'control_center.py'), '--serve', '--port', String(port)], { cwd: runtimeDir, env, detached: true, windowsHide: true, stdio: 'ignore' })
-    child.on('error', () => {})
-    child.unref()
-    for (let i = 0; i < 20 && !disposed; i++) { await sleep(250); if (await healthy(port)) return }
+    controlCenter = createControlCenterService({ runtimeDir, python, port, env, home, logger: ctx?.logger ?? console })
+    await controlCenter.start()
   }
-  const stopWatching = () => { disposed = true }
+  const stopWatching = () => { disposed = true; controlCenter?.stop(); controlCenter = null }
   if (typeof ctx?.effect === 'function') ctx.effect(() => { void boot(); return stopWatching }, 'dsh-lean-workbench: local server')
   else void boot()
   // The host process cwd is not necessarily the user's workspace; production profile supplies workspaceRoot.
@@ -312,7 +347,7 @@ export function apply(ctx, rawConfig = {}) {
   const desktopCall = config.desktopWorker === false ? undefined : (t, o) => callDoubaoDesktopCli(t, { nodePath: nodeForWeb, scriptPath: doubaoDesktopScript, timeoutMs: o?.timeoutMs ?? desktopTimeoutMs, signal: o?.signal })
   const tieredFrontdoor = config.frontdoorCall || ((text, options = {}) => routeFreeWork(text, { doubaoCall: callDoubaoFrontdoor, deepseekCall: (t, o) => callDeepseekWebCli(t, { nodePath: nodeForWeb, scriptPath: deepseekScript, timeoutMs: o?.timeoutMs ?? frontdoorTimeoutMs, signal: o?.signal }), desktopCall, workspaceRoot, desktopTimeoutMs, timeoutMs: options.timeoutMs ?? frontdoorTimeoutMs, signal: options.signal, logger: ctx?.logger ?? console }))
   const observer = createDelegationObserver({ ctx, auditFile, workerLogFile, logger: ctx?.logger ?? console, frontdoorCall: tieredFrontdoor, frontdoorTimeoutMs })
-  try { mkdirSync(dirname(auditFile), { recursive: true }); appendFileSync(join(dirname(auditFile), 'delegation_gate_activations.jsonl'), JSON.stringify({ at: new Date().toISOString(), version: '0.7.1', pid: process.pid, autoFrontdoor: true, tiers: ['T1:deepseek-web', 'T2:doubao', 'T2D:doubao-desktop', 'T3:main'], codeDrafts: 'T2-doubao', desktopAgentAutoRouted: config.desktopWorker !== false, desktopTimeoutMs }) + '\n', 'utf8') } catch {}
+  try { mkdirSync(dirname(auditFile), { recursive: true }); appendFileSync(join(dirname(auditFile), 'delegation_gate_activations.jsonl'), JSON.stringify({ at: new Date().toISOString(), version: '0.7.2', pid: process.pid, autoFrontdoor: true, tiers: ['T1:deepseek-web', 'T2:doubao', 'T2D:doubao-desktop', 'T3:main'], codeDrafts: 'T2-doubao', desktopAgentAutoRouted: config.desktopWorker !== false, desktopTimeoutMs }) + '\n', 'utf8') } catch {}
   if (typeof ctx?.on === 'function' && typeof ctx?.effect === 'function') {
     ctx.effect(() => ctx.on('session/event', observer.onSessionEvent), 'dsh-lean-workbench: free-Doubao-first telemetry')
     ctx.effect(() => ctx.on('agent/pre-step', observer.onPreStep), 'dsh-lean-workbench: free-Doubao-first reminder')

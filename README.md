@@ -1,7 +1,9 @@
-# dsh-lean-workbench v0.7.1
+# dsh-lean-workbench v0.7.2
 
 DSH 原生侧栏「省钱工作台」：按任务难度先找免费通道，并保留主模型验收与付费兜底。发布包是框架；账号登录态、个人记忆、运行日志不入库。
 
+> **v0.7.2 · 侧栏恢复与更新修复**：本地控制台改由插件托管并在卸载/重载时终止，工作目录移出插件安装包（`<home>/run`），不再因 Windows 目录占用让 pnpm 重装报 EPERM、丢失入口文件。控制台仍只监听 `127.0.0.1`，健康检查路径不变。
+>
 > **v0.7.1 · DSH 0.4 适配 + T1 登录态修复**：DeepSeek 登录后的聊天页会对 headless Edge 返回 CloudFront 403；T1 改用同一专用配置的真实非 headless Edge 窗口（已有专用窗口则复用；不要使用 headless Edge 访问已登录聊天页），已验证登录后可在 7.1 秒返回文字。
 >
 > **v0.7.0 · DSH 0.4 适配**：面向 DeepSeek Harness Desktop `0.4.0-rc.2`（Electron 44.11.5 / 内置 Node 24.22.3）与 `dsh-better-sidebar 0.37.0`；`engines.dsh` 为 `>=0.4.0-rc.2 <0.5.0`。T1/T2D 的 Node 查找新增 DSH Desktop 自带运行时路径，不再依赖必须从根启动器继承 `DSH_HOME`；显式 `nodePath` / `dshHome` 配置继续受支持。

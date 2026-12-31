@@ -22,7 +22,8 @@ export async function deepseekWebStatus() {
  * window using this isolated profile works and is reused when already open.
  */
 export function deepseekBrowserArgs({ profile = PROFILE, port = DEEPSEEK_WEB_PORT } = {}) {
-  return ['--remote-debugging-port=' + port, '--remote-allow-origins=*', '--user-data-dir=' + profile, '--profile-directory=Default', '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--window-size=1280,1100', DEEPSEEK_WEB_URL]
+  // Keep timers/frames alive when the dedicated window is occluded; otherwise the virtualized chat list can defer rendering its answer.
+  return ['--remote-debugging-port=' + port, '--remote-allow-origins=*', '--user-data-dir=' + profile, '--profile-directory=Default', '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--window-size=1280,1100', '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion', DEEPSEEK_WEB_URL]
 }
 
 export async function ensureDeepSeekBrowser({ timeoutMs = 20000 } = {}) {
@@ -52,34 +53,56 @@ export async function connectDeepSeekPage() {
 }
 async function waitFor(fn, timeoutMs, intervalMs = 250) { const deadline = Date.now() + timeoutMs; let lastError; while (Date.now() < deadline) { try { const v = await fn(); if (v) return v } catch (err) { lastError = err } await sleep(intervalMs) } throw Error('等待超时' + (lastError ? ': ' + String(lastError.message || lastError).slice(0, 120) : '')) }
 const TEXTAREA_JS = "(() => { const t = document.querySelector('textarea'); return t ? {ok:true,value:t.value,disabled:!!t.disabled,rect:t.getBoundingClientRect().toJSON()} : {ok:false} })()"
-/** Send one raw text prompt to the already-logged-in DeepSeek web chat and return its completed visible answer. */
+// 2026-12 DeepSeek chat UI: final answers carry ds-assistant-message-main-content; reasoning is also rendered in .ds-markdown inside .ds-think-content. Never treat reasoning as the final answer.
+export const ANSWER_STATE_JS = "JSON.stringify((() => { const vis=(e)=>{try{const r=e.getBoundingClientRect();return r.width>0&&r.height>0}catch{return false}}; const main=[...document.querySelectorAll('.ds-assistant-message-main-content')].filter(vis).map(e=>e.innerText||''); const legacy=main.length?[]:[...document.querySelectorAll('.ds-markdown')].filter(e=>vis(e)&&!e.closest('.ds-think-content')).map(e=>e.innerText||''); const answers=main.length?main:legacy; const t=document.querySelector('textarea'); const controls=[...document.querySelectorAll('button,[role=button]')].filter(vis); const stopping=controls.some(e=>/停止生成|停止回答|stop generating/i.test([e.getAttribute('aria-label'),e.getAttribute('title'),e.innerText].filter(Boolean).join(' ').slice(0,160))); return {href:location.href,answers,thinking:!!document.querySelector('.ds-think-content'),taValue:t?t.value:null,stopping}; })())"
+export const SEND_CONTROL_JS = "(() => { const t=document.querySelector('textarea'); if(!t) return {clicked:false,reason:'no-textarea'}; const r=t.getBoundingClientRect(); const named=[...document.querySelectorAll('button,[role=button]')].filter(e=>!e.disabled).find(e=>/发送|send/i.test((e.getAttribute('aria-label')||'')+' '+(e.getAttribute('data-testid')||'')+' '+(e.title||''))); if(named){named.click();return {clicked:true,how:'named'}} const cand=[...document.querySelectorAll('button,[role=button]')].filter(e=>{ if(e.disabled) return false; const b=e.getBoundingClientRect(); return b.width>0&&b.height>0&&b.left>=r.left-1&&b.right<=r.right+1&&b.top>=r.top&&b.top<=r.bottom+100 }).sort((a,b)=>{const A=a.getBoundingClientRect(),B=b.getBoundingClientRect();return B.right-A.right||B.bottom-A.bottom}); const b=cand[0]; if(!b) return {clicked:false,reason:'no-send-control'}; b.click(); return {clicked:true,how:'bottom-right-control',cls:String(b.className).slice(0,100)} })()"
+/** Send one raw text prompt to the already-logged-in DeepSeek web chat and return only the completed final answer. */
 export async function askDeepSeekWeb(text, { timeoutMs = 150000, fresh = true, debug = false } = {}) {
   const prompt = String(text || '').trim(); if (!prompt) return { ok: false, error: '提示词为空', ms: 0 }
   const started = Date.now(); let cdp
   try {
     cdp = await connectDeepSeekPage()
-    if (fresh) { await cdp.send('Page.navigate', { url: DEEPSEEK_WEB_URL }); await sleep(500) }
+    try { await cdp.send('Page.bringToFront') } catch {}
+    // In an occluded non-headless window Chromium can defer the virtualized message render until a frame is produced. A tiny screenshot pumps one frame without touching the user's other windows.
+    const pump = async () => { try { await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 1 }) } catch {} }
+    if (fresh) {
+      // Mark the old document and wait until navigation really replaced it; otherwise a click can race the page unload.
+      const navToken = '__dsh_nav_' + Date.now(); await cdp.eval('window[' + JSON.stringify(navToken) + ']=true')
+      await cdp.send('Page.navigate', { url: DEEPSEEK_WEB_URL }); await sleep(300)
+      await waitFor(async () => { const s = JSON.parse(await cdp.eval('JSON.stringify({ready:document.readyState,href:location.href,old:!!window[' + JSON.stringify(navToken) + ']})')); return s.ready === 'complete' && s.href.startsWith(DEEPSEEK_WEB_URL) && !s.old }, Math.min(25000, timeoutMs))
+    }
     await waitFor(async () => { const ready = await cdp.eval('document.readyState'); const ta = await cdp.eval(TEXTAREA_JS); return ready === 'complete' && ta?.ok && !ta.disabled }, Math.min(25000, timeoutMs))
     const focused = await cdp.eval("(() => { const t=document.querySelector('textarea'); t.focus(); return document.activeElement===t })()"); if (!focused) throw Error('DeepSeek 输入框未聚焦')
     await cdp.send('Input.insertText', { text: prompt }); await sleep(450)
     let ta = await cdp.eval(TEXTAREA_JS); if (String(ta.value || '').trim() !== prompt) { await cdp.eval("(() => { const t=document.querySelector('textarea'); const s=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set; s.call(t," + JSON.stringify(prompt) + "); t.dispatchEvent(new Event('input',{bubbles:true})); return t.value })()"); await sleep(450); ta = await cdp.eval(TEXTAREA_JS) }
     if (String(ta.value || '').trim() !== prompt) throw Error('提示词未能完整填入 DeepSeek 输入框')
     if (debug) console.error('[deepseek-web] filled chars=' + prompt.length)
-    // Prefer the visible send control if it exists, otherwise Enter is DeepSeek's normal send shortcut.
-    const clicked = await cdp.eval("(() => { const t=document.querySelector('textarea'); const box=t.closest('form')||t.parentElement?.parentElement?.parentElement; const cand=[...(box?.querySelectorAll('button,[role=button],[tabindex]')||[])]; const b=cand.find(e=>/发送|send/i.test((e.getAttribute('aria-label')||'')+' '+(e.getAttribute('data-testid')||'')+' '+(e.title||''))); if(b){b.click();return true} return false })()")
-    if (!clicked) { await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }); await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }) }
-    if (debug) console.error('[deepseek-web] submitted clicked=' + clicked)
-    let lastText = ''; let lastChange = Date.now(); let appeared = false; let lastDiag = 0
+    // Current UI renders the send arrow as a role=button div with no aria-label/title; find it by position as a fallback.
+    const click = await cdp.eval(SEND_CONTROL_JS)
+    if (debug) console.error('[deepseek-web] send click=' + JSON.stringify(click))
+    const sentState = async () => JSON.parse(await cdp.eval(ANSWER_STATE_JS))
+    let submitted = false; const sendDeadline = Date.now() + 3500
+    while (Date.now() < sendDeadline) { await sleep(250); await pump(); let s; try { s = await sentState() } catch { continue } if (String(s.taValue || '').trim() === '' || s.answers.length) { submitted = true; break } }
+    if (!submitted) {
+      // Some builds submit on Enter only; send a complete key event including text.
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', unmodifiedText: '\r', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }); await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 })
+      const enterDeadline = Date.now() + 3000
+      while (Date.now() < enterDeadline) { await sleep(250); await pump(); let s; try { s = await sentState() } catch { continue } if (String(s.taValue || '').trim() === '' || s.answers.length) { submitted = true; break } }
+    }
+    if (!submitted) throw Error('提示词已填入但未能发送（未在界面找到可用的发送控件）')
+    let lastText = ''; let lastChange = Date.now(); let appeared = false; let lastDiag = 0; let lastState = null
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
-      const state = JSON.parse(await cdp.eval("JSON.stringify({href:location.href,answers:[...document.querySelectorAll('.ds-markdown')].map(e=>e.innerText||''),tail:document.body.innerText.slice(-220)})"))
-      const joined = state.answers.join('\n\n').trim(); const latest = state.answers.length ? String(state.answers[state.answers.length - 1]).trim() : ''
+      await pump()
+      const state = await sentState(); lastState = state
+      const latest = state.answers.length ? String(state.answers[state.answers.length - 1]).trim() : ''
       if (latest) { if (latest !== lastText) { lastText = latest; lastChange = Date.now() } appeared = true }
-      if (appeared && Date.now() - lastChange >= 1800) { if (debug) console.error('[deepseek-web] answer stable chars=' + lastText.length); return { ok: true, text: lastText, ms: Date.now() - started, url: state.href, model: 'deepseek-web', answerBlocks: state.answers.length } }
-      if (debug && Date.now() - lastDiag > 5000) { lastDiag = Date.now(); console.error('[deepseek-web] waiting ' + JSON.stringify({ url: state.href, blocks: state.answers.length, chars: lastText.length, tail: state.tail.slice(-110) })) }
+      // Only final answer nodes count; ignore reasoning blocks, and wait for the answer to settle before returning.
+      if (appeared && !state.stopping && Date.now() - lastChange >= 2200) { if (debug) console.error('[deepseek-web] final answer stable chars=' + lastText.length); return { ok: true, text: lastText, ms: Date.now() - started, url: state.href, model: 'deepseek-web', answerBlocks: state.answers.length } }
+      if (debug && Date.now() - lastDiag > 5000) { lastDiag = Date.now(); console.error('[deepseek-web] waiting ' + JSON.stringify({ url: state.href, blocks: state.answers.length, chars: lastText.length, thinking: state.thinking, stopping: state.stopping })) }
       await sleep(300)
     }
-    return { ok: false, error: 'DeepSeek 网页答复超时' + (lastText ? '（已有未完成文本，未当成功交付）' : ''), ms: Date.now() - started }
+    return { ok: false, error: 'DeepSeek 网页答复超时' + (lastText ? '（已有未完成文本，未当成功交付）' : (lastState?.thinking ? '（仅出现思考过程，未取到最终答复）' : '')), ms: Date.now() - started }
   } catch (err) { return { ok: false, error: String(err?.message || err).slice(0, 500), ms: Date.now() - started } } finally { try { cdp?.close() } catch {} }
 }
 

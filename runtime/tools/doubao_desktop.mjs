@@ -55,12 +55,19 @@ export async function askDoubaoDesktop(text, { timeoutMs = 240000, debug = false
     const clicked = await cdp.eval(`(() => { const b = document.querySelector('[data-testid="create_office_task_button"]'); if (!b) return false; const hit = b.querySelector('[role=button]') || b; hit.click(); return true })()`)
     if (!clicked) return { ok: false, error: '找不到新建工作任务按钮，界面可能已改版', ms: Date.now() - started }
     for (let i = 0; i < 20; i++) { await sleep(250); try { s = await cdp.eval(STATE) } catch { continue } if (s.editFound && !s.edit && s.contents.length === 0 && !s.running) break }
-    if (!s.editFound || s.edit || s.contents.length !== 0) return { ok: false, error: '新建工作任务后界面未清空；未发送，避免混入旧上下文', ms: Date.now() - started }
+    // A freshly created task can still be hydrating. Give the editor a short settle window before inserting, otherwise the app may reset the first insert.
+    await sleep(650); try { s = await cdp.eval(STATE) } catch {}
+    if (!s.editFound || s.edit || s.contents.length !== 0 || s.running) return { ok: false, error: '新建工作任务后界面未清空或尚未就绪；未发送，避免混入旧上下文', ms: Date.now() - started }
     await cdp.eval(`(() => { const e = document.querySelector('[contenteditable="true"]'); if (!e) return false; e.focus(); return true })()`)
-    await cdp.call('Input.insertText', { text: String(text) }); await sleep(350)
-    s = await cdp.eval(STATE); const norm = (x) => Array.from(String(x || '')).filter((ch) => ch.trim().length > 0).join(''); if (!s.edit || norm(s.edit) !== norm(text)) return { ok: false, error: '输入框文字校验失败，未发送（可能界面已改版或文本含不支持字符）', ms: Date.now() - started }
-    const sent = await cdp.eval(`(() => { const b = [...document.querySelectorAll('button')].find((x) => (x.innerText || x.getAttribute('aria-label') || '').trim() === '发送' && !x.disabled); if (!b) return false; b.click(); return true })()`)
-    if (!sent) return { ok: false, error: '文本已填入但找不到发送按钮，未发送；草稿保留在输入框', ms: Date.now() - started }
+    await cdp.call('Input.insertText', { text: String(text) })
+    const norm = (x) => Array.from(String(x || '')).filter((ch) => ch.trim().length > 0).join('')
+    // The editor updates asynchronously (and is slower on some launches); poll for the complete text instead of checking once after a fixed delay.
+    let matched = false
+    for (let i = 0; i < 30; i++) { await sleep(150); try { s = await cdp.eval(STATE) } catch { continue } if (s.edit && norm(s.edit) === norm(text)) { matched = true; break } }
+    if (!matched) { if (debug) log('input mismatch', JSON.stringify({ expectedChars: norm(text).length, actualChars: norm(s?.edit || '').length })); return { ok: false, error: '输入框文字校验失败，未发送（可能界面已改版、仍在加载或文本含不支持字符）', ms: Date.now() - started } }
+    let sent = false
+    for (let i = 0; i < 20 && !sent; i++) { try { sent = await cdp.eval(`(() => { const b = [...document.querySelectorAll('button')].find((x) => (x.innerText || x.getAttribute('aria-label') || '').trim() === '发送' && !x.disabled); if (!b) return false; b.click(); return true })()`) } catch {} if (!sent) await sleep(150) }
+    if (!sent) return { ok: false, error: '文本已填入但找不到可用的发送按钮，未发送；草稿保留在输入框', ms: Date.now() - started }
     log('sent', 'chars=' + String(text).length)
     let lastKey = ''; let observedRun = false; let stableIdle = 0
     while (Date.now() < deadline) {

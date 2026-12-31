@@ -683,16 +683,28 @@ def main(argv=None):
         return 1
     if args.stop:
         info = read_json(info_path(wb), {})
-        pid = info.get("pid")
-        if not pid or not health_probe(args.port):
+        ready = health_probe(args.port)
+        # The health endpoint is authoritative; a PID file can be stale after an interrupted start.
+        pid = (ready or {}).get("pid") or info.get("pid")
+        if not pid or not ready:
             print("没有运行中的指挥中心。")
             return 0
         try:
-            os.kill(int(pid), signal.SIGTERM)
-        except OSError as exc:
+            if os.name == "nt":
+                # Windows os.kill(SIGTERM) raises WinError 87 for this detached process; taskkill works without a console.
+                subprocess.run(["taskkill", "/PID", str(int(pid)), "/F"], capture_output=True, timeout=10)
+            else:
+                os.kill(int(pid), signal.SIGTERM)
+        except (OSError, subprocess.SubprocessError) as exc:
             print("停止失败：%s" % exc)
             return 1
-        time.sleep(0.5)
+        for _ in range(30):
+            if not health_probe(args.port):
+                break
+            time.sleep(0.1)
+        if health_probe(args.port):
+            print("停止失败：PID %s 仍在响应，请手动结束该进程。" % pid)
+            return 1
         try:
             info_path(wb).unlink()
         except OSError:
