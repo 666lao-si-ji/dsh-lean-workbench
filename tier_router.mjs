@@ -24,7 +24,7 @@ export function classifyTaskTier(raw) {
 }
 
 /** Run the free tier first. Only infrastructure failure at T1 falls through to Doubao; content quality stays a main-model acceptance decision. */
-export async function routeFreeWork(text, { doubaoCall, deepseekCall, desktopCall, workspaceRoot = 'D:/Download/DSH Workench', desktopTimeoutMs = 300000, timeoutMs = 150000, signal, logger } = {}) {
+export async function routeFreeWork(text, { doubaoCall, deepseekCall, desktopCall, workspaceRoot = 'D:/Download/DSH Workench', desktopTimeoutMs = 300000, timeoutMs = 150000, signal, sessionId = '', logger } = {}) {
   const desktop = desktopDelegationEligibility(text, { workspaceRoot })
   if (desktop.eligible && typeof desktopCall === 'function') {
     let r
@@ -36,7 +36,7 @@ export async function routeFreeWork(text, { doubaoCall, deepseekCall, desktopCal
   if (decision.tier === 'T3') return { ok: true, handledByMain: true, tier: 'T3', provider: 'main', model: 'paid-main', text: '', ms: 0, route: 'T3:main-direct', reason: decision.reason }
   if (decision.tier === 'T1') {
     let d1
-    try { if (typeof deepseekCall !== 'function') throw Error('DeepSeek 网页调用器未配置'); d1 = await deepseekCall(text, { timeoutMs, signal }) } catch (err) { d1 = { ok: false, error: String(err?.message || err) } }
+    try { if (typeof deepseekCall !== 'function') throw Error('DeepSeek 网页调用器未配置'); d1 = await deepseekCall(text, { timeoutMs, signal, ...(sessionId ? { sessionId } : {}) }) } catch (err) { d1 = { ok: false, error: String(err?.message || err) } }
     if (d1?.ok === true && String(d1.text || '').trim()) return { ...d1, ok: true, text: String(d1.text).trim(), tier: 'T1', provider: 'deepseek-web', model: d1.model || 'deepseek-web', route: 'T1:deepseek-web', reason: decision.reason }
     const fail1 = String(d1?.error || '返回空内容'); logger?.warn?.('[lean-router] T1 DeepSeek web unavailable, escalating once to Doubao: %s', fail1)
     let d2
